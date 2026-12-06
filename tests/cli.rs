@@ -52,6 +52,27 @@ fn crop_serve_parses() {
 }
 
 #[test]
+fn no_fullscreen_flag_parses() {
+    let cli = Cli::try_parse_from(["imagecropper", "album", "-F", "/x"]).unwrap();
+    let Commands::Album(a) = cli.command else {
+        panic!("expected album")
+    };
+    assert!(a.headless.no_fullscreen);
+
+    let cli = Cli::try_parse_from(["imagecropper", "crop", "--no-fullscreen", "/x"]).unwrap();
+    let Commands::Crop(c) = cli.command else {
+        panic!("expected crop")
+    };
+    assert!(c.headless.no_fullscreen);
+
+    let cli = Cli::try_parse_from(["imagecropper", "album", "/x"]).unwrap();
+    let Commands::Album(a) = cli.command else {
+        panic!("expected album")
+    };
+    assert!(!a.headless.no_fullscreen);
+}
+
+#[test]
 fn push_credit_default() {
     let cli = Cli::try_parse_from(["imagecropper", "album", "/x"]).unwrap();
     let Commands::Album(a) = cli.command else {

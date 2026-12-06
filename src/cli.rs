@@ -204,6 +204,10 @@ pub struct HeadlessArgs {
     /// Initial per-client preview push credit in KB
     #[arg(long, default_value_t = 4096)]
     pub push_credit_kb: u32,
+
+    /// Open the native window in windowed mode instead of fullscreen
+    #[arg(short = 'F', long = "no-fullscreen", default_value_t = false)]
+    pub no_fullscreen: bool,
 }
 
 #[derive(Args, Debug)]

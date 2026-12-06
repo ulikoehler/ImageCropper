@@ -79,9 +79,9 @@ fn run_gpucheck() -> Result<()> {
     Ok(())
 }
 
-fn fullscreen_window() -> eframe::NativeOptions {
+fn gui_window(fullscreen: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_fullscreen(true),
+        viewport: egui::ViewportBuilder::default().with_fullscreen(fullscreen),
         ..Default::default()
     }
 }
@@ -120,7 +120,7 @@ fn run_crop(args: CropArgs) -> Result<()> {
 
     eframe::run_native(
         "ImageCropper",
-        fullscreen_window(),
+        gui_window(!args.headless.no_fullscreen),
         Box::new(move |cc| {
             match ImageCropperApp::new(cc, Vec::new(), options.clone(), scan_slot.take()) {
                 Ok(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
@@ -178,7 +178,7 @@ fn run_album(args: AlbumArgs) -> Result<()> {
     let mut scan_slot = Some(scan);
     eframe::run_native(
         "ImageCropper Album",
-        fullscreen_window(),
+        gui_window(!args.headless.no_fullscreen),
         Box::new(move |_cc| {
             Ok(
                 Box::new(AlbumCropApp::new(Vec::new(), options, scan_slot.take()))
