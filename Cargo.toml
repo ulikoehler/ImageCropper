@@ -1,6 +1,6 @@
 [package]
 name = "imagecropper"
-version = "0.4.1"
+version = "1.0.0-beta1"
 edition = "2021"
 homepage = "https://github.com/ulikoehler/ImageCropper"
 repository = "https://github.com/ulikoehler/ImageCropper"

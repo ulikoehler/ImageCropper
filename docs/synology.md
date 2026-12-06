@@ -58,7 +58,7 @@ anywhere on a mounted volume). `~/ic-static` above lands in
 Sanity check on the NAS:
 
 ```sh
-~/ic-static --version    # imagecropper 0.4.1
+~/ic-static --version    # imagecropper 1.0.0-beta1
 ~/ic-static gpucheck     # reports "wgpu adapter: NOT FOUND" — expected
 ```
 
