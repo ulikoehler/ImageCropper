@@ -807,3 +807,18 @@ pub fn remove_pack_if_empty(dir: &Path) {
     drop(packs);
     let _ = std::fs::remove_file(dir.join(PACK_FILE));
 }
+
+/// Unregister `dir`'s pack and unlink the file unconditionally — for
+/// caches gone stale wholesale (e.g. the source directory no longer
+/// holds images), where every index record is dead but
+/// [`remove_pack_if_empty`]'s live-index check would keep the file
+/// forever. The pack is marked dead so still-shared handles refuse
+/// writes. Unlike [`Pack::open`] this never creates the file or dir.
+pub fn remove_pack(dir: &Path) {
+    let mut packs = PACKS.lock().unwrap();
+    if let Some(pack) = packs.remove(dir) {
+        pack.lock().unwrap().dead = true;
+    }
+    drop(packs);
+    let _ = std::fs::remove_file(dir.join(PACK_FILE));
+}

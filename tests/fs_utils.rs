@@ -306,6 +306,116 @@ fn collect_images_with_regex_blacklist_excludes_matching_paths() {
 }
 
 #[test]
+fn scan_sweep_removes_previews_of_imageless_dirs() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    // Stale caches in a dir that no longer holds images.
+    let stale = root.join("stale");
+    let pdir = stale.join(PREVIEWS_DIR);
+    fs::create_dir_all(&pdir).unwrap();
+    fs::write(pdir.join("thumbs.pack"), b"junk").unwrap();
+    fs::write(pdir.join("old.jpg"), b"junk").unwrap();
+    // A dir with images keeps its previews.
+    let live = root.join("live");
+    fs::create_dir(&live).unwrap();
+    fs::write(live.join("img.png"), []).unwrap();
+    let live_pdir = live.join(PREVIEWS_DIR);
+    fs::create_dir(&live_pdir).unwrap();
+    fs::write(live_pdir.join("thumbs.pack"), b"junk").unwrap();
+
+    collect_images(&[root.to_path_buf()], true).unwrap();
+
+    assert!(!pdir.exists(), "imageless dir's previews dir must go");
+    assert!(live_pdir.join("thumbs.pack").exists());
+}
+
+#[test]
+fn scan_sweep_removes_files_pack_of_empty_root() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    // Snapshot from a previous scan — the images are gone now.
+    files_pack::save(
+        root,
+        &[(
+            root.to_path_buf(),
+            "gone.png".to_string(),
+            1,
+            1,
+            0,
+            0,
+        )],
+    );
+    assert!(files_pack::pack_path(root).exists());
+
+    collect_images(&[root.to_path_buf()], true).unwrap();
+    assert!(!files_pack::pack_path(root).exists());
+}
+
+#[test]
+fn scan_sweep_keeps_files_pack_with_live_subdir_records() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("img.png"), []).unwrap();
+    // Snapshot covering the subdir — a non-recursive scan can't see it.
+    files_pack::save(
+        root,
+        &[(sub.clone(), "img.png".to_string(), 0, 0, 0, 0)],
+    );
+    // Root's own previews dir holds a stale thumbs.pack plus the pack
+    // (files_pack::save already created the dir).
+    let pdir = root.join(PREVIEWS_DIR);
+    fs::write(pdir.join("thumbs.pack"), b"junk").unwrap();
+
+    collect_images(&[root.to_path_buf()], false).unwrap();
+
+    assert!(
+        files_pack::pack_path(root).exists(),
+        "live subdir records must survive a flat scan"
+    );
+    assert!(!pdir.join("thumbs.pack").exists());
+    assert!(pdir.exists(), "files.pack keeps the previews dir alive");
+}
+
+/// Write a minimal `files.pack` ("ICF4") with one dir record whose mtime
+/// is 0 — permanently stale regardless of filesystem timestamp
+/// granularity.
+fn write_stale_files_pack(root: &Path, dir: &Path, name: &str) {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&0x34_46_43_49u32.to_le_bytes()); // MAGIC "ICF4"
+    buf.extend_from_slice(&1u32.to_le_bytes()); // dir count
+    let ds = dir.to_string_lossy();
+    buf.extend_from_slice(&(ds.len() as u16).to_le_bytes());
+    buf.extend_from_slice(ds.as_bytes());
+    buf.extend_from_slice(&0u128.to_le_bytes()); // mtime → never matches
+    buf.push(1); // leaf
+    buf.extend_from_slice(&1u32.to_le_bytes()); // file count
+    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    buf.extend_from_slice(name.as_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes()); // len
+    buf.extend_from_slice(&0u64.to_le_bytes()); // sig
+    buf.extend_from_slice(&0u32.to_le_bytes()); // w
+    buf.extend_from_slice(&0u32.to_le_bytes()); // h
+    let pdir = root.join(PREVIEWS_DIR);
+    fs::create_dir_all(&pdir).unwrap();
+    fs::write(files_pack::pack_path(root), &buf).unwrap();
+}
+
+#[test]
+fn scan_sweep_drops_files_pack_once_subdir_records_stale() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("img.png"), []).unwrap();
+    write_stale_files_pack(root, &sub, "img.png");
+
+    collect_images(&[root.to_path_buf()], false).unwrap();
+    assert!(!files_pack::pack_path(root).exists());
+}
+
+#[test]
 fn format_savings_summary_reports_savings_and_growth() {
     let mut stats = ConversionStats::default();
     stats.record(4096, 1024);

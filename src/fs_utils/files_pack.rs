@@ -116,6 +116,25 @@ pub fn save(root: &Path, files: &[(PathBuf, String, u64, u64, u32, u32)]) {
     }
 }
 
+/// Delete the snapshot outright — the scan covered `root` and found no
+/// images, so every record is stale.
+pub fn clear(root: &Path) {
+    let _ = std::fs::remove_file(pack_path(root));
+}
+
+/// Do unchanged subdirectory records remain that a *recursive* rescan
+/// could still seed? Non-recursive scans never see them, so an "empty"
+/// result only proves the root's direct children are bare — the pack
+/// must survive while subdir records may still be valid.
+pub fn has_live_subdir_records(root: &Path) -> bool {
+    match load(root, true) {
+        Some((dirs, _)) => dirs
+            .iter()
+            .any(|(d, r)| d.as_path() != root && !r.files.is_empty()),
+        None => false,
+    }
+}
+
 /// Load and validate: returns (unchanged dirs → their file records for
 /// instant seeds, dirs the walker may prune entirely). `recursive` selects
 /// the safe skip set: non-recursive scans only ever read the root's direct

@@ -238,16 +238,27 @@ pub fn walk_images_seeded(
         })
         .collect();
     let covered = |p: &Path| p.parent().is_some_and(|d| seeded.contains(d));
+    // Post-scan sweep bookkeeping: `seen` = dirs the scan covered,
+    // `media` = dirs holding a supported image (pre-filter — "empty"
+    // means no images at all, not just none matching the filter). Seed
+    // parents count as media even though the walker prunes their dirs.
+    let mut dirs_seen = std::collections::HashSet::new();
+    let mut dirs_with_media = std::collections::HashSet::new();
     for ev in seeds {
         if emitted >= limit {
-            return;
+            break;
+        }
+        if let ScanEvent::Found { path, .. } | ScanEvent::Cached { path, .. } = &ev {
+            if let Some(d) = path.parent() {
+                dirs_with_media.insert(d.to_path_buf());
+            }
         }
         emit(ev);
         emitted += 1;
     }
     for path in paths {
         if emitted >= limit {
-            return;
+            break;
         }
         // One stat covers exists/is_file/is_dir and the signature — the
         // old code stat'ed the root up to three times.
@@ -277,6 +288,7 @@ pub fn walk_images_seeded(
                 emitted += 1;
             }
         } else if meta.is_dir() {
+            dirs_seen.insert(path.to_path_buf());
             if recursive {
                 for entry in WalkDir::new(path)
                     .follow_links(false)
@@ -289,22 +301,27 @@ pub fn walk_images_seeded(
                     })
                     .filter_map(|e| e.ok())
                 {
+                    if entry.file_type().is_dir() {
+                        dirs_seen.insert(entry.path().to_path_buf());
+                    }
                     if covered(entry.path()) {
                         continue;
                     }
-                    if entry.file_type().is_file()
-                        && is_supported_image(entry.path())
-                        && filter.is_none_or(|f| f.matches(entry.path()))
-                    {
-                        let meta = entry.metadata().ok();
-                        emit(ScanEvent::Found {
-                            path: entry.path().to_path_buf(),
-                            bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                            sig: meta.as_ref().map(meta_sig).unwrap_or(0),
-                        });
-                        emitted += 1;
-                        if emitted >= limit {
-                            return;
+                    if entry.file_type().is_file() && is_supported_image(entry.path()) {
+                        if let Some(d) = entry.path().parent() {
+                            dirs_with_media.insert(d.to_path_buf());
+                        }
+                        if filter.is_none_or(|f| f.matches(entry.path())) {
+                            let meta = entry.metadata().ok();
+                            emit(ScanEvent::Found {
+                                path: entry.path().to_path_buf(),
+                                bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                                sig: meta.as_ref().map(meta_sig).unwrap_or(0),
+                            });
+                            emitted += 1;
+                            if emitted >= limit {
+                                break;
+                            }
                         }
                     }
                 }
@@ -332,9 +349,12 @@ pub fn walk_images_seeded(
                                 .as_ref()
                                 .map(|t| t.is_file() || (t.is_symlink() && p.is_file()))
                                 .unwrap_or_else(|| p.is_file());
+                            let supported = is_file && is_supported_image(&p);
+                            if supported {
+                                dirs_with_media.insert(path.to_path_buf());
+                            }
                             if covered(&p)
-                                || !is_file
-                                || !is_supported_image(&p)
+                                || !supported
                                 || !filter.is_none_or(|f| f.matches(&p))
                             {
                                 continue;
@@ -356,13 +376,44 @@ pub fn walk_images_seeded(
                             });
                             emitted += 1;
                             if emitted >= limit {
-                                return;
+                                break;
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    // files.pack is per scan root: drop it when the root produced no
+    // images at all — but only after a complete scan (a truncated walk
+    // may simply not have reached the files yet), and for
+    // non-recursive scans only when no unchanged subdirectory records
+    // could still seed a later recursive run. Runs before the previews
+    // purge so a root whose previews dir held only files.pack ends up
+    // with the whole dir removed.
+    if emitted < limit {
+        for root in paths {
+            if !fs::metadata(root).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            if dirs_with_media.iter().any(|d| d.starts_with(root)) {
+                continue;
+            }
+            if recursive || !files_pack::has_live_subdir_records(root) {
+                files_pack::clear(root);
+            }
+        }
+    }
+    // Post-scan sweep: directories the scan covered but that hold no
+    // supported images can't need preview caches — drop their stale
+    // thumbs.pack + legacy flat previews, so emptied folders (and
+    // folders opened while still empty) don't keep
+    // `.imagecropper-previews` artifacts around. Runs even when
+    // --max-files truncated the walk: visited dirs are verified empty
+    // either way.
+    for dir in dirs_seen.difference(&dirs_with_media) {
+        previews::purge_previews_dir(dir);
     }
 }
 

@@ -507,6 +507,28 @@ where
     }
 }
 
+/// Drop `dir`'s whole `.imagecropper-previews` contents — every
+/// `thumbs.pack` record and legacy flat preview is stale because the
+/// directory holds no images — then remove the dir itself when nothing
+/// remains. `files.pack` (the per-root scan snapshot) is preserved: it
+/// is managed by the scan, not the preview cache. Unlike
+/// [`pack::remove_pack_if_empty`] this does not consult the pack index —
+/// stale records keep it non-empty forever.
+pub fn purge_previews_dir(dir: &Path) {
+    let pdir = dir.join(PREVIEWS_DIR);
+    crate::fs_utils::pack::remove_pack(&pdir);
+    let keep = crate::fs_utils::files_pack::pack_path(dir);
+    if let Ok(entries) = std::fs::read_dir(&pdir) {
+        for entry in entries.flatten() {
+            if entry.path() == keep {
+                continue;
+            }
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(&pdir);
+}
+
 /// Does `preview_name` (`<source>.<len>-<mtime>.jpg`) belong to one of
 /// `sources`? Parsing the source out of the name keeps the scan O(1) per
 /// entry; the prefix fallback covers files from older preview formats.
