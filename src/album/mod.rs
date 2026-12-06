@@ -388,21 +388,33 @@ impl AlbumApp {
                 }
             }
         }
+        // Entries whose preview can never be produced leave the album
+        // entirely — collected here, dropped once the result loop ends.
+        let mut undeliverable: Vec<PathBuf> = Vec::new();
         for result in self.thumbnailer.poll() {
             let Some(&idx) = self.positions.get(&result.path) else {
                 continue; // File was removed from the album meanwhile.
             };
-            let entry = &mut self.entries[idx];
             match result.image {
                 Some(image) => {
+                    let entry = &mut self.entries[idx];
                     let [w, h] = image.size;
                     if h > 0 {
                         entry.aspect = w as f32 / h as f32;
                     }
                     entry.color = Some(image);
                 }
-                None => entry.failed = true,
+                None => {
+                    if result.permanent {
+                        undeliverable.push(result.path.clone());
+                    } else {
+                        self.entries[idx].failed = true;
+                    }
+                }
             }
+        }
+        if !undeliverable.is_empty() {
+            self.drop_entries(undeliverable);
         }
 
         for result in self.deleter.poll() {
@@ -440,6 +452,51 @@ impl AlbumApp {
                 }
             }
         }
+    }
+
+    /// Drop entries whose preview can never be produced (undecodable or
+    /// vanished source). Indices shift, so selection/focus/anchor remap
+    /// by path — the same dance as [`Self::resort_after_scan`].
+    fn drop_entries(&mut self, paths: Vec<PathBuf>) {
+        let drop: std::collections::HashSet<PathBuf> = paths.into_iter().collect();
+        let hidden = drop.len();
+        let sel_paths: BTreeSet<PathBuf> = self
+            .selected
+            .iter()
+            .filter_map(|&i| self.entries.get(i).map(|e| e.path.clone()))
+            .collect();
+        let focus_path = self.entries.get(self.focus).map(|e| e.path.clone());
+        let anchor_path = self.entries.get(self.anchor).map(|e| e.path.clone());
+        self.entries.retain(|e| !drop.contains(&e.path));
+        self.rebuild_index();
+        self.selected = sel_paths
+            .iter()
+            .filter_map(|p| self.positions.get(p).copied())
+            .collect();
+        self.focus = focus_path
+            .and_then(|p| self.positions.get(&p).copied())
+            .unwrap_or(0);
+        self.anchor = anchor_path
+            .and_then(|p| self.positions.get(&p).copied())
+            .unwrap_or(self.focus);
+        if !self.entries.is_empty() {
+            self.focus = self.focus.min(self.entries.len() - 1);
+            self.anchor = self.anchor.min(self.entries.len() - 1);
+        }
+        // Index-keyed UI state from the last painted frame is stale now.
+        self.last_visible = 0..0;
+        self.painted.clear();
+        self.drag_start = None;
+        self.drag_base = None;
+        self.drag_anchor = None;
+        self.drag_active = false;
+        self.enqueue_cursor = self.enqueue_cursor.min(self.entries.len());
+        self.full_loaded.retain(|p| !drop.contains(p));
+        if self.fs_path.as_ref().is_some_and(|p| drop.contains(p)) {
+            self.fs_tex = None;
+            self.fs_path = None;
+        }
+        self.status = format!("Hidden {hidden} unreadable image(s)");
     }
 
     /// Queue thumbnails for `priority` indices first (the visible tiles),

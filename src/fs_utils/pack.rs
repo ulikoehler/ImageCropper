@@ -56,10 +56,13 @@ struct Entry {
 
 type Key = (String, u64, u128);
 
-/// Open pack: file handle + index + garbage accounting. All access is
-/// serialized by the registry mutex wrapping each `Pack`.
+/// Open pack: in-memory index + garbage accounting over `thumbs.pack`.
+/// The file itself is NOT held open — every lookup/append opens it, does
+/// positioned I/O and closes again. A scan across thousands of directories
+/// would otherwise pin one fd per `.imagecropper-previews` dir and exhaust
+/// the process fd limit (EMFILE → "too many open files" preview failures).
+/// All access is serialized by the registry mutex wrapping each `Pack`.
 pub struct Pack {
-    file: std::fs::File,
     pack_path: PathBuf,
     index: HashMap<Key, Entry>,
     /// Source name → its single live signature. At most one signature
@@ -103,13 +106,33 @@ impl Pack {
         dir.join(PACK_FILE)
     }
 
+    /// Fresh fd for positioned reads; `None` when the pack can't be opened
+    /// (unlinked by `remove_pack_if_empty`, deleted externally, EMFILE).
+    fn open_ro(&self) -> Option<std::fs::File> {
+        std::fs::File::open(&self.pack_path).ok()
+    }
+
+    /// Fresh fd for positioned writes/appends and fsync. `create` lets
+    /// appends self-heal a `thumbs.pack` deleted out from under us (the
+    /// `dead` flag still refuses writes after `remove_pack_if_empty`).
+    fn open_rw(&self) -> Option<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&self.pack_path)
+            .ok()
+    }
+
     /// Open (or create) the pack for `dir`, replaying the record log and
     /// sweeping leftover flat-cache files (`.jpg`, `.sha256`, `.tmp-*`)
     /// from before the pack format existed.
     pub fn open(dir: &Path) -> Option<Self> {
         std::fs::create_dir_all(dir).ok()?;
         let path = Self::path(dir);
-        let file = std::fs::OpenOptions::new()
+        // Create up front (read+write so appends never need a mode
+        // change), then drop the handle — `Pack` keeps no fd.
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -123,7 +146,6 @@ impl Pack {
             garbage: 0,
             dead: false,
             since_sync: 0,
-            file,
         };
         pack.replay();
         pack.sweep_legacy(dir);
@@ -138,13 +160,14 @@ impl Pack {
     /// on slow/remote filesystems.
     fn replay(&mut self) {
         const BODY: usize = 8 + 16 + 32 + 2 + 4;
-        let file_len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
-        // A cloned fd gives the reader its own file offset and keeps the
-        // borrow of `self.file` out of the parse loop. try_clone is a
-        // plain dup(2) — if it ever fails, treat the pack as empty-but-
-        // present: appends continue at `len` and stale records simply
-        // age out as garbage instead of wedging the whole cache.
-        let Ok(file) = self.file.try_clone() else {
+        let file_len = std::fs::metadata(&self.pack_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        // The reader gets its own transient fd — `Pack` holds none
+        // between operations. If the open fails, treat the pack as
+        // empty-but-present: appends continue at `len` and stale records
+        // simply age out as garbage instead of wedging the whole cache.
+        let Ok(file) = std::fs::File::open(&self.pack_path) else {
             self.len = file_len;
             return;
         };
@@ -232,7 +255,9 @@ impl Pack {
         if end < file_len {
             // Torn tail (crash mid-append): cut it so later appends don't
             // build on top of garbage.
-            let _ = self.file.set_len(end);
+            if let Some(f) = self.open_rw() {
+                let _ = f.set_len(end);
+            }
         }
         self.len = end;
     }
@@ -278,8 +303,9 @@ impl Pack {
         if !ent.has_jpeg || ent.dim != dim || ent.jpeg_len == 0 {
             return None;
         }
+        let mut file = self.open_ro()?;
         let mut buf = vec![0u8; ent.jpeg_len as usize];
-        read_full_at(&mut self.file, &mut buf, ent.off).ok()?;
+        read_full_at(&mut file, &mut buf, ent.off).ok()?;
         Some((buf, hex(&ent.hash)))
     }
 
@@ -319,7 +345,9 @@ impl Pack {
             // The tombstone emptied the pack → rewrite it: truncate in
             // place instead of keeping a file full of dead records.
             if self.index.is_empty() && self.names.is_empty() && self.len > 0 {
-                let _ = self.file.set_len(0);
+                if let Some(f) = self.open_rw() {
+                    let _ = f.set_len(0);
+                }
                 self.len = 0;
                 self.garbage = 0;
             } else {
@@ -380,7 +408,7 @@ impl Pack {
             return None;
         }
         let mut off = self.len;
-        match write_all_at(&mut self.file, rec, off) {
+        match self.write_at(rec, off) {
             Ok(()) => {}
             Err(e) if crate::fs_utils::is_no_space(&e) => {
                 // Disk full: compaction is the pack's only safe cleanup —
@@ -388,7 +416,7 @@ impl Pack {
                 // the retry lands at the new (smaller) tail.
                 self.compact_now();
                 off = self.len;
-                write_all_at(&mut self.file, rec, off).ok()?;
+                self.write_at(rec, off).ok()?;
             }
             Err(_) => return None,
         }
@@ -396,11 +424,11 @@ impl Pack {
         self.since_sync += 1;
         if self.since_sync >= SYNC_EVERY {
             self.since_sync = 0;
-            // fsync on a cloned fd, off the critical path: a slow device
-            // must not stall every lookup/append queued on this pack's
-            // mutex. Losing the unsynced tail is safe either way — the
-            // records just regenerate.
-            if let Ok(f) = self.file.try_clone() {
+            // fsync on a short-lived fd, off the critical path: a slow
+            // device must not stall every lookup/append queued on this
+            // pack's mutex. Losing the unsynced tail is safe either way —
+            // the records just regenerate.
+            if let Some(f) = self.open_rw() {
                 std::thread::spawn(move || {
                     let _ = f.sync_data();
                 });
@@ -409,6 +437,15 @@ impl Pack {
         // payload offset = record start + header (7) — callers add their
         // own variable parts; only `append` uses it, so hand back the base.
         Some(off)
+    }
+
+    /// One positioned write through a freshly opened fd — the pack file
+    /// is never held open between operations (see the struct docs).
+    fn write_at(&self, rec: &[u8], off: u64) -> std::io::Result<()> {
+        let mut file = self
+            .open_rw()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "pack not open"))?;
+        write_all_at(&mut file, rec, off)
     }
 
     /// Dead bytes currently sitting in the pack file.
@@ -430,13 +467,17 @@ impl Pack {
     pub fn compact_now(&mut self) {
         // Rebuild records from the index: every entry carries everything
         // needed to re-encode its record except the jpeg bytes themselves,
-        // which are read back out of the current file.
+        // which are read back out of the current file through one
+        // transient fd (the pack holds none between operations).
+        let Ok(mut file) = std::fs::File::open(&self.pack_path) else {
+            return;
+        };
         let mut recs: Vec<(Key, Entry, Vec<u8>)> = Vec::with_capacity(self.index.len());
         for (k, e) in &self.index {
             let mut jpeg = Vec::new();
             if e.has_jpeg {
                 jpeg.resize(e.jpeg_len as usize, 0);
-                if read_full_at(&mut self.file, &mut jpeg, e.off).is_err() {
+                if read_full_at(&mut file, &mut jpeg, e.off).is_err() {
                     return; // keep the old pack rather than risk losing data
                 }
             }
@@ -481,17 +522,13 @@ impl Pack {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.pack_path)
-        {
-            self.file = f;
-            self.index = new_index;
-            self.names = new_names;
-            self.len = pos;
-            self.garbage = 0;
-        }
+        // The rename landed — the index now describes the new file.
+        // No fd needs swapping: the next operation opens `pack_path`
+        // fresh and sees the compacted log.
+        self.index = new_index;
+        self.names = new_names;
+        self.len = pos;
+        self.garbage = 0;
     }
 
     /// Latest recorded content hash for `name` — the live signature

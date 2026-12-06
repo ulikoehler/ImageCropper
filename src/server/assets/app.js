@@ -460,8 +460,10 @@ function onData(f){
           if(it&&!it.removed&&dataWs&&dataWs.readyState===1){
             act.retried=true;act.queued=false;act.at=Date.now();
             it.removed=true;thumbs.delete(it.id);
+            const dir=manifest.dirs[it.dir_index]||"";
             dataWs.send(frame(CL_ACTION,0,str(JSON.stringify({
-              tag:ev.tag,kind:act.kind,id:it.id,sig:it.sig}))));
+              tag:ev.tag,kind:act.kind,id:it.id,sig:it.sig,
+              path:dir?dir+"/"+it.name:it.name}))));
             scheduleDraw();
             return;
           }
@@ -820,8 +822,12 @@ addEventListener("keydown",e=>{
       pendingActions.set(tag,{kind,at:Date.now(),queued:false,ids:[it.id]});
       // Optimistic: the tile vanishes now, the FS op lands async.
       it.removed=true;thumbs.delete(it.id);
+      // `path` is the resync-proof target: ids are positional and get
+      // reassigned by manifest rebuilds, the path does not.
+      const dir=manifest.dirs[it.dir_index]||"";
       dataWs.send(frame(CL_ACTION,0,str(JSON.stringify({
-        tag,kind,id:it.id,sig:it.sig}))));
+        tag,kind,id:it.id,sig:it.sig,
+        path:dir?dir+"/"+it.name:it.name}))));
     }
     selected.clear();layoutDirty=true;
     // Scroll to the survivor at the deletion point (or the last

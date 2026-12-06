@@ -123,6 +123,14 @@ impl PreviewFail {
     pub fn cancelled() -> Self {
         Self::new("cancelled", 0, "interrupted")
     }
+    /// Content/state-determined failure: the file cannot produce this
+    /// preview in its current state (undecodable bytes, unencodable
+    /// thumbnail, vanished/unreadable source), so listings drop it
+    /// instead of parking a dead tile. `io`/`cancelled`/`internal` may
+    /// succeed on retry and keep the item listed.
+    pub fn permanent(&self) -> bool {
+        matches!(self.kind, "gone" | "decode" | "encode")
+    }
 }
 
 /// Deterministic preview file name for a source file: embeds the signature so

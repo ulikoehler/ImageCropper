@@ -526,6 +526,55 @@ fn rescan_without_reorder_never_resyncs_on_appends() {
     assert_eq!(names, ["b.png", "a.png"]);
 }
 
+/// Actions used to resolve targets by positional id — but every manifest
+/// resync (scan-end sort, fs-watch rebuild fallback) reassigns ids, so an
+/// action crossing one hit the wrong slot or failed "item no longer in
+/// manifest". The path hint ignores id churn: it resolves while the path
+/// still names a live item and nothing once it has left the manifest.
+#[test]
+fn resolve_path_hint_survives_resync_renumbering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["a.png", "b.png", "c.png"] {
+        write_image(root.join(name), &solid_image(10, 10, [1, 1, 1, 255]));
+    }
+    let state = ServerState::new(
+        vec![
+            root.join("a.png"),
+            root.join("b.png"),
+            root.join("c.png"),
+        ],
+        vec![root.to_path_buf()],
+        ServeMode::Album,
+        imagecropper::cli::MouseSelectMode::Sequence,
+        2,
+        None,
+        4096,
+        None,
+        false,
+    );
+    let b = root.join("b.png");
+    let c = root.join("c.png");
+
+    // Tombstone b (the ws_data eager tombstone), then a scan-end rebuild
+    // compacts it away — c's positional id shifts 2 → 1.
+    state.remove_path(&b);
+    state.finish_scan(imagecropper::cli::SortOrder::Filename, false);
+    assert_eq!(state.position_of(&c), Some(1), "resync renumbered c");
+    assert!(state.path_of(2).is_none(), "old id is out of range now");
+
+    // The path hint still finds c — and only while it is a live item.
+    assert_eq!(
+        state.resolve_path_hint(&c.to_string_lossy()),
+        Some(c.clone())
+    );
+    assert_eq!(state.resolve_path_hint(&b.to_string_lossy()), None);
+    assert_eq!(
+        state.resolve_path_hint(&root.join("never-listed.png").to_string_lossy()),
+        None
+    );
+}
+
 /// Regression: a file moved away mid-scan must not reappear. Reproduces the
 /// ws_data sequence (dispatch + eager tombstone), then a watcher-style
 /// rescan whose listing still contains the file (slow-mount staleness),
@@ -613,4 +662,51 @@ fn moved_file_never_resurfaces_through_rescan() {
             }
         }
     }
+}
+
+/// A file whose preview can never be produced leaves the listing: the
+/// content-determined produce failure evicts it, and rescans can't
+/// resurrect it while the bytes are unchanged. A fixed file (new
+/// signature) lists again.
+#[test]
+fn undecodable_preview_evicts_item_and_blocks_relisting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let good = root.join("good.png");
+    let bad = root.join("bad.png");
+    write_image(&good, &solid_image(10, 10, [1, 1, 1, 255]));
+    std::fs::write(&bad, b"not an image").unwrap();
+    let state = ServerState::new(
+        vec![good.clone(), bad.clone()],
+        vec![root.to_path_buf()],
+        ServeMode::Album,
+        imagecropper::cli::MouseSelectMode::Sequence,
+        2,
+        None,
+        4096,
+        None,
+        false,
+    );
+    assert!(state.position_of(&bad).is_some());
+
+    // The pump/want path: produce fails with a content-determined kind,
+    // then the failure evicts the item.
+    let err = state.previews.get_or_produce(&bad).unwrap_err();
+    assert_eq!(err.kind, "decode");
+    state.evict_on_preview_fail(&bad, &err);
+    assert_eq!(state.position_of(&bad), None, "failed preview must delist");
+    assert!(state.position_of(&good).is_some(), "good file unaffected");
+
+    // Rescans must not resurrect it while the content is unchanged —
+    // both the diff and the full-rebuild listing paths filter it.
+    assert_eq!(state.upsert_files(vec![(bad.clone(), None)]), 0);
+    state.rebuild_manifest_diff(vec![good.clone(), bad.clone()], &[root.to_path_buf()], true);
+    state.rebuild_manifest(vec![good.clone(), bad.clone()], &[root.to_path_buf()]);
+    assert_eq!(state.position_of(&bad), None, "rescan resurrected bad.png");
+    assert!(state.position_of(&good).is_some());
+
+    // Fix the file: a new signature makes it listable again.
+    write_image(&bad, &solid_image(10, 10, [2, 2, 2, 255]));
+    state.rebuild_manifest_diff(vec![good.clone(), bad.clone()], &[root.to_path_buf()], true);
+    assert!(state.position_of(&bad).is_some(), "fixed file must relist");
 }

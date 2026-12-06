@@ -472,6 +472,25 @@ impl PreviewStore {
         self.pool.request(path);
     }
 
+    /// Whether `path` has a remembered *content-determined* produce
+    /// failure (undecodable source, unencodable thumbnail) for its
+    /// current file state. The manifest consults this so files that can
+    /// never yield a preview stay out of the listing across rescans.
+    ///
+    /// Unlike [`Self::fail_pending`] this verifies against a fresh
+    /// `stat`, not the `sigs` hint: suppressed files are never re-sniffed,
+    /// so the hint would stay stale and a fixed file (new signature)
+    /// could never come back.
+    pub fn permanent_failure(&self, path: &Path) -> bool {
+        let fails = self.fails.lock().unwrap();
+        let Some(e) = fails.get(path) else {
+            return false;
+        };
+        matches!(e.fail.kind, "decode" | "encode")
+            && e.sig != 0
+            && crate::fs_utils::previews::preview_sig_u64(path) == Some(e.sig)
+    }
+
     /// Whether `path` has a produce failure that still applies — used to
     /// keep known-bad files out of the pin/preload queues.
     fn fail_pending(&self, path: &Path) -> bool {

@@ -150,6 +150,48 @@ fn tombstones_accumulate_until_the_compaction_floor() {
     assert_eq!(p.lookup("2.png", 1, 1, 256).unwrap().0, jpeg(2));
 }
 
+/// The registry must not pin a `thumbs.pack` fd per directory — album
+/// scans span thousands of dirs and would exhaust the process fd limit
+/// (EMFILE → "too many open files" preview failures). Operations open
+/// the file transiently instead.
+#[cfg(unix)]
+#[test]
+fn registry_holds_no_fd_per_directory() {
+    fn open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+    let tmp = tempdir().unwrap();
+    let before = open_fds();
+    let mut packs = Vec::new();
+    for i in 0..64 {
+        let dir = tmp.path().join(format!("d{i}"));
+        let pack = pack_for(&dir).unwrap();
+        pack.lock()
+            .unwrap()
+            .put("a.png", 1, 1, &hash(i as u8), 256, &jpeg(i as u8));
+        packs.push(pack);
+    }
+    // Lookups exercise the transient read path too.
+    for (i, pack) in packs.iter().enumerate() {
+        assert_eq!(
+            pack.lock()
+                .unwrap()
+                .lookup("a.png", 1, 1, 256)
+                .unwrap()
+                .0,
+            jpeg(i as u8)
+        );
+    }
+    drop(packs);
+    // Transient fds (tempdir handles, the read_dir's own fd, other
+    // tests' files in this shared process) can shift the baseline —
+    // what must not happen is +64 held packs.
+    assert!(
+        open_fds() < before + 32,
+        "pack registry must not hold one fd per directory"
+    );
+}
+
 #[test]
 fn fully_invalidated_pack_is_rewritten_empty() {
     let tmp = tempdir().unwrap();

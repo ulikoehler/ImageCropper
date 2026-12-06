@@ -21,6 +21,27 @@ pub use crate::fs_utils::previews::{
 pub struct ThumbResult {
     pub path: PathBuf,
     pub image: Option<egui::ColorImage>,
+    /// Content/state-determined failure (undecodable or vanished source)
+    /// — the album drops the entry instead of parking a dead "failed"
+    /// tile. Transient IO failures keep the tile: a mount hiccup must
+    /// not empty the album.
+    pub permanent: bool,
+}
+
+/// What one pipeline job resolved to: the decoded preview, or `None`
+/// plus whether the failure is content-determined.
+struct ThumbOutcome {
+    image: Option<egui::ColorImage>,
+    permanent: bool,
+}
+
+impl ThumbOutcome {
+    fn failed(f: &crate::fs_utils::previews::PreviewFail) -> Self {
+        Self {
+            image: None,
+            permanent: f.permanent(),
+        }
+    }
 }
 
 /// Background preview generator that loads/generates small previews for all
@@ -35,7 +56,7 @@ pub struct ThumbResult {
 /// modification time, so changed files automatically produce fresh previews
 /// and stale preview files are cleaned up.
 pub struct Thumbnailer {
-    pool: ThumbPipeline<Option<egui::ColorImage>>,
+    pool: ThumbPipeline<ThumbOutcome>,
     /// Fullscreen-size (1920) preview jobs for hold-`f`.
     screen_pool: AdaptivePool<Option<egui::ColorImage>>,
     pub pending: HashSet<PathBuf>,
@@ -60,13 +81,15 @@ impl Thumbnailer {
                     let sig = thumb_sigs.lock().unwrap().get(path).copied();
                     match preview_read(path, sig) {
                         Ok(job) => ReadStage::Job(job),
-                        Err(_) => ReadStage::Done(None),
+                        Err(f) => ReadStage::Done(ThumbOutcome::failed(&f)),
                     }
                 },
-                |path, job| {
-                    preview_compute_image(path, job)
-                        .ok()
-                        .map(|i| to_color_image(&i))
+                |path, job| match preview_compute_image(path, job) {
+                    Ok(img) => ThumbOutcome {
+                        image: Some(to_color_image(&img)),
+                        permanent: false,
+                    },
+                    Err(f) => ThumbOutcome::failed(&f),
                 },
             ),
             screen_pool: AdaptivePool::new(2, 4, move |path| {
@@ -102,9 +125,13 @@ impl Thumbnailer {
     /// Drain finished jobs, updating the pending set.
     pub fn poll(&mut self) -> Vec<ThumbResult> {
         let mut done = Vec::new();
-        for (path, image) in self.pool.poll() {
+        for (path, out) in self.pool.poll() {
             self.pending.remove(&path);
-            done.push(ThumbResult { path, image });
+            done.push(ThumbResult {
+                path,
+                image: out.image,
+                permanent: out.permanent,
+            });
         }
         done
     }
@@ -126,7 +153,13 @@ impl Thumbnailer {
         let mut done = Vec::new();
         for (path, image) in self.screen_pool.poll() {
             self.pending_screen.remove(&path);
-            done.push(ThumbResult { path, image });
+            // Fullscreen failures never delist — the tile preview already
+            // proved the source decodes.
+            done.push(ThumbResult {
+                path,
+                image,
+                permanent: false,
+            });
         }
         done
     }

@@ -279,6 +279,21 @@ impl ServerState {
         self.manifest.read().unwrap().path_of(id)
     }
 
+    /// Resolve a client-supplied path hint to a live manifest path.
+    /// Unlike [`Self::path_of`] this survives manifest resyncs — ids are
+    /// positional and get reassigned, paths don't. The hint is honored
+    /// only while it names a live item, keeping actions scoped to the
+    /// manifest (a tombstoned or never-listed path resolves to `None`).
+    pub fn resolve_path_hint(&self, hint: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(hint);
+        self.manifest
+            .read()
+            .unwrap()
+            .positions
+            .contains_key(&path)
+            .then_some(path)
+    }
+
     /// Number of items currently in the manifest (grows while scanning).
     pub fn item_count(&self) -> usize {
         self.manifest.read().unwrap().items.len()
@@ -354,7 +369,11 @@ impl ServerState {
             // resurface before the op lands. Already departed (a scan batch
             // enumerated the directory before the rename) — must not come
             // back either.
-            .filter(|(p, _)| !self.actions.is_pending(p) && !self.is_gone(p))
+            .filter(|(p, _)| {
+                !self.actions.is_pending(p)
+                    && !self.is_gone(p)
+                    && !self.previews.permanent_failure(p)
+            })
             .collect();
         let sniffed: Vec<(PathBuf, u32, u32, u64, u64)> =
             par_map(&items, |(p, known)| self.sniff_file(p.clone(), *known));
@@ -378,7 +397,10 @@ impl ServerState {
                 // before a (slow-mount) sniff — a delete/move may have
                 // landed in between, and a tombstoned path must never
                 // come back as a fresh append or live upsert.
-                if self.actions.is_pending(&path) || self.is_gone(&path) {
+                if self.actions.is_pending(&path)
+                    || self.is_gone(&path)
+                    || self.previews.permanent_failure(&path)
+                {
                     continue;
                 }
                 if let Some(&id) = m.positions.get(&path) {
@@ -565,6 +587,22 @@ impl ServerState {
             Out::Missing => {
                 self.upsert_files(vec![(path.to_path_buf(), None)]);
             }
+        }
+    }
+
+    /// A preview produce failed for `path`. Content-determined failures
+    /// (undecodable source, unencodable thumbnail, vanished file) mean
+    /// the item can never show a thumbnail — evict it from the listing
+    /// like a delete would. Transient kinds (`io`, `cancelled`,
+    /// `internal`) keep the item: a mount hiccup must not empty the
+    /// album, and the failure cache retries them anyway.
+    pub fn evict_on_preview_fail(
+        &self,
+        path: &Path,
+        fail: &crate::fs_utils::previews::PreviewFail,
+    ) {
+        if fail.permanent() {
+            self.remove_path(path);
         }
     }
 
@@ -787,11 +825,10 @@ impl ServerState {
                 for (path, preview) in state.previews.poll() {
                     if let Err(f) = &preview {
                         state.dbg.note_preview_err(f.kind);
-                        // Deleted outside ImageCropper — background
-                        // produces (preload/pins) discover it too.
-                        if f.kind == "gone" {
-                            state.remove_path(&path);
-                        }
+                        // Content-determined failures (gone, undecodable)
+                        // evict the item — background produces (preload/
+                        // pins) discover them too, no client want needed.
+                        state.evict_on_preview_fail(&path, f);
                     }
                     if let Some(id) = state.position_of(&path) {
                         let dims = preview
@@ -904,7 +941,11 @@ impl ServerState {
         // back (the listing may predate the rename).
         let files: Vec<PathBuf> = files
             .into_iter()
-            .filter(|p| !self.actions.is_pending(p) && !self.is_gone(p))
+            .filter(|p| {
+                !self.actions.is_pending(p)
+                    && !self.is_gone(p)
+                    && !self.previews.permanent_failure(p)
+            })
             .collect();
         // When `reorder` is set the listing is in the user's `-o` order
         // (filename/EXIF/size/…). The diff path can only tombstone and
@@ -981,7 +1022,10 @@ impl ServerState {
                 // Re-check under the lock: a delete/move may have landed
                 // between the filter above and this insert (the sniff is
                 // the slow part on remote mounts).
-                if self.actions.is_pending(&path) || self.is_gone(&path) {
+                if self.actions.is_pending(&path)
+                    || self.is_gone(&path)
+                    || self.previews.permanent_failure(&path)
+                {
                     continue;
                 }
                 present.insert(path.clone());
@@ -1095,7 +1139,11 @@ impl ServerState {
         // back either.
         let files: Vec<PathBuf> = files
             .into_iter()
-            .filter(|p| !self.actions.is_pending(p) && !self.is_gone(p))
+            .filter(|p| {
+                !self.actions.is_pending(p)
+                    && !self.is_gone(p)
+                    && !self.previews.permanent_failure(p)
+            })
             .collect();
         // Reuse stored dims/sig for files whose (size, mtime) signature is
         // unchanged — a rescan then stats each file instead of re-parsing
@@ -1131,7 +1179,11 @@ impl ServerState {
         // while `files` was being sniffed — the tombstone must win.
         let files: Vec<PathBuf> = files
             .into_iter()
-            .filter(|p| !self.actions.is_pending(p) && !self.is_gone(p))
+            .filter(|p| {
+                !self.actions.is_pending(p)
+                    && !self.is_gone(p)
+                    && !self.previews.permanent_failure(p)
+            })
             .collect();
         let fresh =
             Manifest::build_with(&files, roots, self.mode, self.mouse_select, version, sniff);

@@ -255,7 +255,7 @@ async fn handle(socket: WebSocket, state: Arc<ServerState>) {
                 // per group instead of one per thumb cuts message dispatch
                 // and lets the client decode them in parallel off one Blob.
                 let mut batch: Vec<(u32, u64, Vec<u8>)> = Vec::new();
-                let mut gone_paths: Vec<std::path::PathBuf> = Vec::new();
+                let mut evict_paths: Vec<std::path::PathBuf> = Vec::new();
                 while let Some(done) = handles.next().await {
                     let Ok((id, path, sig, produced)) = done else {
                         continue;
@@ -269,10 +269,10 @@ async fn handle(socket: WebSocket, state: Arc<ServerState>) {
                                 std::sync::atomic::Ordering::Relaxed,
                             );
                             state.dbg.note_preview_err(f.kind);
-                            // Deleted outside ImageCropper — drop it from
+                            // Content-determined failure — drop it from
                             // the listing once the queue lock is released.
-                            if f.kind == "gone" {
-                                gone_paths.push(path);
+                            if f.permanent() {
+                                evict_paths.push(path);
                             }
                         }
                         Some(Ok(p)) => {
@@ -328,7 +328,7 @@ async fn handle(socket: WebSocket, state: Arc<ServerState>) {
                         .send(Frame::new(EV_THUMB_BATCH, 0, thumb_batch_payload(&batch)))
                         .await;
                 }
-                for path in gone_paths {
+                for path in evict_paths {
                     state.remove_path(&path);
                 }
             }
@@ -441,12 +441,10 @@ async fn handle(socket: WebSocket, state: Arc<ServerState>) {
                                         std::sync::atomic::Ordering::Relaxed,
                                     );
                                     state.dbg.note_preview_err(f.kind);
-                                    // Deleted outside ImageCropper — drop
-                                    // it from the listing like an action
-                                    // delete would.
-                                    if f.kind == "gone" {
-                                        state.remove_path(&path);
-                                    }
+                                    // Content-determined failure —
+                                    // evict it from the listing like an
+                                    // action delete would.
+                                    state.evict_on_preview_fail(&path, &f);
                                     // A wanted thumbnail that failed must
                                     // reach the client — silence leaves the
                                     // tile spinning forever. `sig` goes out
@@ -535,9 +533,7 @@ async fn handle(socket: WebSocket, state: Arc<ServerState>) {
                                     // visibly instead of spinning.
                                     Ok(Ok(Err(f))) => {
                                         state.dbg.note_preview_err(f.kind);
-                                        if f.kind == "gone" {
-                                            state.remove_path(&path);
-                                        }
+                                        state.evict_on_preview_fail(&path, &f);
                                         if let Ok(json) = serde_json::to_string(
                                             &serde_json::json!({
                                                 "ev": "thumb-error",
@@ -577,7 +573,15 @@ async fn handle(socket: WebSocket, state: Arc<ServerState>) {
                 if let Ok(env) = serde_json::from_slice::<ActionEnvelope>(&frame.payload) {
                     let kind = env.action.kind();
                     let id = env.action.id();
-                    match state.path_of(id) {
+                    // A client-supplied path hint is authoritative: ids are
+                    // positional and resyncs reassign them, so `id` alone
+                    // can name the wrong file (or none) mid-rescan. With no
+                    // hint, fall back to the positional id as before.
+                    let resolved = match &env.path {
+                        Some(hint) => state.resolve_path_hint(hint),
+                        None => state.path_of(id),
+                    };
+                    match resolved {
                         Some(path) => {
                             state.actions.dispatch(env.tag, env.action, path.clone());
                             // Ack the *enqueue* right away: the op is now in

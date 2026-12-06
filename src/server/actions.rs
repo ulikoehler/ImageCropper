@@ -279,6 +279,13 @@ pub struct ActionEnvelope {
     pub tag: u32,
     #[serde(flatten)]
     pub action: Action,
+    /// Content-stable target path. Positional manifest ids are reassigned
+    /// by every resync (re-sort, fs-watch rebuild), so an action that
+    /// crosses one resolves to the wrong slot — or fails "item no longer
+    /// in manifest". The path hint ignores id churn entirely; the server
+    /// honors it only while it still names a live manifest item.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// One queued delete/move. Unlike crop/resave these never touch the
