@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::mpsc::{Receiver, TryRecvError},
 };
 
@@ -35,6 +36,10 @@ const TILE_GAP: f32 = 4.0;
 /// Maximum number of GPU textures kept for previews; off-screen previews are
 /// evicted beyond this and reloaded from the on-disk cache when scrolled back.
 const MAX_TEXTURES: usize = 1500;
+/// Decoded previews uploaded to the GPU per frame. Bursts of arrivals
+/// (initial load, fast scroll/drag) are amortized over frames instead of
+/// hitching a single one with dozens of texture creations.
+const MAX_TEX_UPLOADS_PER_FRAME: usize = 24;
 /// How many thumbnail jobs may be in flight at once per worker thread.
 const IN_FLIGHT_PER_THREAD: usize = 8;
 
@@ -88,6 +93,18 @@ impl Entry {
     }
 }
 
+/// Cached [`JustifiedLayout`]: the layout depends only on the aspect
+/// sequence, content width and row height — all captured here — so a
+/// drag that changes none of them reuses the previous pass instead of
+/// paying an O(n) layout + allocation every frame.
+struct LayoutCache {
+    width: f32,
+    row_height: f32,
+    len: usize,
+    fingerprint: u64,
+    layout: Rc<JustifiedLayout>,
+}
+
 struct AlbumKeys {
     left: bool,
     right: bool,
@@ -131,6 +148,10 @@ pub struct AlbumApp {
     pub crop_options: AppOptions,
     crop_request: Option<PathBuf>,
     is_exiting: bool,
+    /// Set once we send `ViewportCommand::Close` ourselves — the command
+    /// comes back as `close_requested()` next frame, and the root app's
+    /// `logic` must not veto our own close with `CancelClose`.
+    close_sent: bool,
     windowed_mode_set: bool,
     deleted_files: usize,
     moved_files: usize,
@@ -161,6 +182,13 @@ pub struct AlbumApp {
     drag_mode: u8,
     drag_anchor: Option<usize>,
     drag_active: bool,
+    /// Live modifier-free sequence drag: the selection as an inclusive
+    /// tile-index range, materialized into `selected` on release. Keeps
+    /// an O(k log k) BTreeSet rebuild off the per-frame path while
+    /// dragging across a large album.
+    drag_range: Option<(usize, usize)>,
+    /// Last computed justified layout — see [`LayoutCache`].
+    layout_cache: Option<LayoutCache>,
     /// Drag-select mode (`sequence` default / `rubber-band`).
     mouse_select: crate::cli::MouseSelectMode,
     /// `--force-delete`: unlink instead of moving to `.imagecropper-trash`.
@@ -202,6 +230,7 @@ impl AlbumApp {
             crop_options: options.crop,
             crop_request: None,
             is_exiting: false,
+            close_sent: false,
             windowed_mode_set: false,
             deleted_files: 0,
             moved_files: 0,
@@ -224,6 +253,8 @@ impl AlbumApp {
             drag_mode: 0,
             drag_anchor: None,
             drag_active: false,
+            drag_range: None,
+            layout_cache: None,
             mouse_select: options.mouse_select,
             force_delete: options.force_delete,
             painted: Vec::new(),
@@ -243,6 +274,37 @@ impl AlbumApp {
             .enumerate()
             .map(|(i, e)| (e.path.clone(), i))
             .collect();
+    }
+
+    /// Cheap fingerprint of the aspect sequence — the layout cache key.
+    /// FNV-1a over the aspect bit patterns: O(n) but allocation-free and
+    /// far cheaper than the layout pass it guards.
+    fn aspects_fingerprint(&self) -> u64 {
+        let mut fp = 0xcbf29ce484222325u64;
+        for e in &self.entries {
+            fp = (fp ^ u64::from(e.aspect.to_bits())).wrapping_mul(0x100000001b3);
+        }
+        fp
+    }
+
+    /// Materialize a live drag range into `selected` — on release, or
+    /// before a key that reads/rewrites the selection.
+    fn commit_drag_range(selected: &mut BTreeSet<usize>, drag_range: &mut Option<(usize, usize)>) {
+        if let Some((a, b)) = drag_range.take() {
+            *selected = (a..=b).collect();
+        }
+    }
+
+    /// Drop all in-flight drag state — required whenever `entries` is
+    /// reordered or shrunk, since drag indices would point at the wrong
+    /// tiles.
+    fn reset_drag(&mut self) {
+        self.drag_start = None;
+        self.drag_base = None;
+        self.drag_mode = 0;
+        self.drag_anchor = None;
+        self.drag_active = false;
+        self.drag_range = None;
     }
 
     /// Pull newly discovered paths from the background scan (deduped by
@@ -330,6 +392,7 @@ impl AlbumApp {
             .collect();
         self.entries = paths.iter().filter_map(|p| by_path.remove(p)).collect();
         self.rebuild_index();
+        self.reset_drag();
         self.selected = sel_paths
             .iter()
             .filter_map(|p| self.positions.get(p).copied())
@@ -486,10 +549,7 @@ impl AlbumApp {
         // Index-keyed UI state from the last painted frame is stale now.
         self.last_visible = 0..0;
         self.painted.clear();
-        self.drag_start = None;
-        self.drag_base = None;
-        self.drag_anchor = None;
-        self.drag_active = false;
+        self.reset_drag();
         self.enqueue_cursor = self.enqueue_cursor.min(self.entries.len());
         self.full_loaded.retain(|p| !drop.contains(p));
         if self.fs_path.as_ref().is_some_and(|p| drop.contains(p)) {
@@ -628,6 +688,7 @@ impl AlbumApp {
         let first_gone = targets.iter().min().copied().unwrap_or(0);
         self.entries.retain(|e| !remove.contains(&e.path));
         self.selected.clear();
+        self.reset_drag();
         self.rebuild_index();
         if self.entries.is_empty() {
             self.focus = 0;
@@ -674,6 +735,7 @@ impl AlbumApp {
         let first_gone = targets.iter().min().copied().unwrap_or(0);
         self.entries.retain(|e| !remove.contains(&e.path));
         self.selected.clear();
+        self.reset_drag();
         self.rebuild_index();
         if self.entries.is_empty() {
             self.focus = 0;
@@ -693,6 +755,7 @@ impl AlbumApp {
     /// the crop app's file list (the origin may have been renamed to the
     /// output format, or removed entirely if deleted).
     pub fn sync_after_crop(&mut self, origin: &Path, resulting: Vec<PathBuf>) {
+        self.reset_drag();
         let Some(&idx) = self.positions.get(origin) else {
             return;
         };
@@ -751,6 +814,10 @@ impl AlbumApp {
 
     pub fn update(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
         let ctx = ui.ctx().clone();
+        // Window close (X / Alt+F4) takes the ESC path: `AlbumCropApp`'s
+        // `logic` vetoes the immediate close; here the request drives
+        // the same graceful exit so queued deletes/moves drain first.
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
         self.drain_scan();
         self.drain_results();
 
@@ -777,6 +844,7 @@ impl AlbumApp {
                     }
                     self.summary_printed = true;
                 }
+                self.close_sent = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }
@@ -805,14 +873,60 @@ impl AlbumApp {
             let layout_width = width * self.view_width;
             let x_off = (width - layout_width) / 2.0;
             let row_height = (self.base_height * self.zoom).clamp(24.0, 2048.0);
-            let aspects: Vec<f32> = self.entries.iter().map(|e| e.aspect).collect();
-            let layout = layout_justified(&aspects, layout_width, row_height, TILE_GAP);
+            // The layout only depends on the aspect sequence, content
+            // width and row height — reuse the last pass while they are
+            // unchanged (e.g. throughout a drag) instead of paying O(n)
+            // every frame.
+            let fingerprint = self.aspects_fingerprint();
+            let layout = match &self.layout_cache {
+                Some(c)
+                    if c.width.to_bits() == layout_width.to_bits()
+                        && c.row_height.to_bits() == row_height.to_bits()
+                        && c.len == self.entries.len()
+                        && c.fingerprint == fingerprint =>
+                {
+                    c.layout.clone()
+                }
+                _ => {
+                    let aspects: Vec<f32> =
+                        self.entries.iter().map(|e| e.aspect).collect();
+                    let layout = Rc::new(layout_justified(
+                        &aspects,
+                        layout_width,
+                        row_height,
+                        TILE_GAP,
+                    ));
+                    self.layout_cache = Some(LayoutCache {
+                        width: layout_width,
+                        row_height,
+                        len: self.entries.len(),
+                        fingerprint,
+                        layout: layout.clone(),
+                    });
+                    layout
+                }
+            };
 
             let keys = Self::read_keys(&ctx);
             let modifiers = ctx.input(|i| i.modifiers);
 
-            if keys.escape {
-                if !self.selected.is_empty() {
+            // A live modifier-free sequence drag keeps its range in
+            // `drag_range` instead of `selected` — materialize it before
+            // any key that reads or rewrites the selection.
+            if self.drag_range.is_some()
+                && (keys.toggle || keys.select_all || keys.delete || keys.move_sel)
+            {
+                Self::commit_drag_range(&mut self.selected, &mut self.drag_range);
+            }
+
+            if keys.escape || close_requested {
+                if self.drag_range.is_some() {
+                    // Esc/X mid-drag: cancel the drag and clear the
+                    // selection rather than quitting on the first press.
+                    self.reset_drag();
+                    self.selected.clear();
+                    self.status = "Selection cleared".into();
+                } else if !self.selected.is_empty() {
                     self.selected.clear();
                     self.status = "Selection cleared".into();
                 } else {
@@ -994,6 +1108,7 @@ impl AlbumApp {
                         self.scroll_to_focus = false;
                     }
 
+                    let mut uploads_left = MAX_TEX_UPLOADS_PER_FRAME;
                     for i in new_visible.clone() {
                         let tile = layout.tiles[i];
                         let rect = tile.translate(off);
@@ -1001,8 +1116,9 @@ impl AlbumApp {
 
                         let texture_id = {
                             let entry = &mut self.entries[i];
-                            if entry.texture.is_none() {
+                            if entry.texture.is_none() && uploads_left > 0 {
                                 if let Some(color) = entry.color.take() {
+                                    uploads_left -= 1;
                                     entry.texture = Some(ctx.load_texture(
                                         format!("thumb-{}", i),
                                         color,
@@ -1043,7 +1159,11 @@ impl AlbumApp {
                             );
                         }
 
-                        if self.selected.contains(&i) {
+                        let selected_hit = match self.drag_range {
+                            Some((a, b)) => i >= a && i <= b,
+                            None => self.selected.contains(&i),
+                        };
+                        if selected_hit {
                             painter.rect_stroke(
                                 rect.shrink(2.0),
                                 0.0,
@@ -1113,26 +1233,41 @@ impl AlbumApp {
                     .find(|(_, r)| r.contains(rect.max))
                     .map(|(i, _)| *i)
                     .or_else(|| self.painted_nearest(rect.max));
-                let hits: BTreeSet<usize> = match self.mouse_select {
-                    crate::cli::MouseSelectMode::Sequence => {
-                        match (self.drag_anchor, cur) {
-                            (Some(a), Some(c)) => (a.min(c)..=a.max(c)).collect(),
-                            _ => Default::default(),
-                        }
+                match self.mouse_select {
+                    // Modifier-free sequence drags select one contiguous
+                    // range — track it as a range and materialize into
+                    // `selected` only on release, instead of rebuilding a
+                    // BTreeSet over the whole span every frame.
+                    crate::cli::MouseSelectMode::Sequence if self.drag_mode == 0 => {
+                        self.drag_range = match (self.drag_anchor, cur) {
+                            (Some(a), Some(c)) => Some((a.min(c), a.max(c))),
+                            _ => None,
+                        };
                     }
-                    crate::cli::MouseSelectMode::RubberBand => self
-                        .painted
-                        .iter()
-                        .filter(|(_, r)| r.intersects(rect))
-                        .map(|(i, _)| *i)
-                        .collect(),
-                };
-                let base = self.drag_base.clone().unwrap_or_default();
-                self.selected = match self.drag_mode {
-                    1 => base.union(&hits).copied().collect(),
-                    2 => base.symmetric_difference(&hits).copied().collect(),
-                    _ => hits,
-                };
+                    _ => {
+                        self.drag_range = None;
+                        let hits: BTreeSet<usize> = match self.mouse_select {
+                            crate::cli::MouseSelectMode::Sequence => {
+                                match (self.drag_anchor, cur) {
+                                    (Some(a), Some(c)) => (a.min(c)..=a.max(c)).collect(),
+                                    _ => Default::default(),
+                                }
+                            }
+                            crate::cli::MouseSelectMode::RubberBand => self
+                                .painted
+                                .iter()
+                                .filter(|(_, r)| r.intersects(rect))
+                                .map(|(i, _)| *i)
+                                .collect(),
+                        };
+                        let base = self.drag_base.clone().unwrap_or_default();
+                        self.selected = match self.drag_mode {
+                            1 => base.union(&hits).copied().collect(),
+                            2 => base.symmetric_difference(&hits).copied().collect(),
+                            _ => hits,
+                        };
+                    }
+                }
                 if let Some(i) = cur {
                     self.focus = i;
                 }
@@ -1154,6 +1289,8 @@ impl AlbumApp {
                 self.drag_base = None;
                 self.drag_anchor = None;
                 self.drag_active = false;
+                // Drag over: materialize the live range into `selected`.
+                Self::commit_drag_range(&mut self.selected, &mut self.drag_range);
             }
 
             let painter = ui.painter().clone();
@@ -1266,17 +1403,29 @@ impl AlbumApp {
         if self.scan_errors > 0 {
             line += &format!(" — {} scan error(s)", self.scan_errors);
         }
-        if !self.selected.is_empty() {
-            let bytes: u64 = self
-                .selected
-                .iter()
-                .filter_map(|&i| self.entries.get(i))
-                .map(|e| e.bytes)
-                .sum();
+        // A live drag shows its range, not the (stale) committed set.
+        let (sel_len, sel_bytes) = match self.drag_range {
+            Some((a, b)) => (
+                b - a + 1,
+                self.entries
+                    .get(a..=b)
+                    .map(|s| s.iter().map(|e| e.bytes).sum())
+                    .unwrap_or(0),
+            ),
+            None => (
+                self.selected.len(),
+                self.selected
+                    .iter()
+                    .filter_map(|&i| self.entries.get(i))
+                    .map(|e| e.bytes)
+                    .sum(),
+            ),
+        };
+        if sel_len > 0 {
             line += &format!(
                 " — {} selected ({})",
-                self.selected.len(),
-                format_size(bytes)
+                sel_len,
+                format_size(sel_bytes)
             );
         }
         if !self.deleter.pending.is_empty() {
@@ -1337,6 +1486,20 @@ impl AlbumCropApp {
 }
 
 impl App for AlbumCropApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
+        // Window close (X / Alt+F4) takes the ESC path in `ui`/`update`:
+        // veto the immediate close so queued deletes/moves/saves can
+        // drain on the "remaining" screen. Covers the embedded crop
+        // session too — its own `logic` never runs while embedded. Our
+        // own `ViewportCommand::Close` surfaces as `close_requested` too
+        // — never veto that or shutdown deadlocks on a black screen.
+        if !self.album.close_sent
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
         if let Some(crop) = self.crop.as_mut() {
             <ImageCropperApp as App>::ui(crop, ui, frame);

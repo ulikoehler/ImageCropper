@@ -29,6 +29,41 @@ pub fn verbose() -> bool {
     VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Drop the calling thread to idle scheduling priority so interactive
+/// work (the egui UI thread) always wins CPU when background pools
+/// saturate every core — e.g. decoding thousands of previews off a slow
+/// network mount. Linux: `SCHED_IDLE`, which needs no privileges and
+/// runs only on CPU the normal-priority threads don't want. Other
+/// platforms: no-op (per-thread nice isn't portable).
+#[cfg(target_os = "linux")]
+pub fn deprioritize_thread() {
+    // SAFETY: `param` is a valid sched_param; pid 0 targets the calling
+    // thread. Failure just leaves the default policy — harmless.
+    unsafe {
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = 0;
+        libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+    }
+}
+
+/// Non-Linux stub — see the Linux version.
+#[cfg(not(target_os = "linux"))]
+pub fn deprioritize_thread() {}
+
+/// `thread::spawn` for background/batch workers (preview decode/read
+/// pools, deletes/moves, scan walker, savers): they yield to the UI
+/// thread under CPU contention. Interactive decode — e.g. the crop
+/// view's image loader — stays on plain `thread::spawn`.
+pub fn spawn_background<F>(f: F) -> std::thread::JoinHandle<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::spawn(move || {
+        deprioritize_thread();
+        f();
+    })
+}
+
 static SIGINT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Install a SIGINT (Ctrl-C) handler that only raises a flag — callers
@@ -169,10 +204,16 @@ fn normalize_filter_path(path: &Path) -> String {
 #[derive(Debug, Clone)]
 pub enum ScanEvent {
     /// An image file matched — emitted the moment it is discovered, with
-    /// its byte size and folded content signature (both from the one
-    /// metadata call the walker already makes — consumers never need to
-    /// re-stat the file for listing purposes).
-    Found { path: PathBuf, bytes: u64, sig: u64 },
+    /// its byte size, mtime (nanos since epoch; `None` when unknown) and
+    /// folded content signature (all from the one metadata call the
+    /// walker already makes — consumers never need to re-stat the file
+    /// for listing purposes).
+    Found {
+        path: PathBuf,
+        bytes: u64,
+        sig: u64,
+        mtime_nanos: Option<u128>,
+    },
     /// A cached entry from `files.pack` (dir mtime unchanged): the consumer
     /// gets the recorded dims + signature, no re-sniff needed.
     Cached {
@@ -284,6 +325,7 @@ pub fn walk_images_seeded(
                     path: path.to_path_buf(),
                     bytes: meta.len(),
                     sig: meta_sig(&meta),
+                    mtime_nanos: meta_mtime_nanos(&meta),
                 });
                 emitted += 1;
             }
@@ -317,6 +359,7 @@ pub fn walk_images_seeded(
                                 path: entry.path().to_path_buf(),
                                 bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
                                 sig: meta.as_ref().map(meta_sig).unwrap_or(0),
+                                mtime_nanos: meta.as_ref().and_then(meta_mtime_nanos),
                             });
                             emitted += 1;
                             if emitted >= limit {
@@ -372,6 +415,7 @@ pub fn walk_images_seeded(
                             emit(ScanEvent::Found {
                                 bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
                                 sig: meta.as_ref().map(meta_sig).unwrap_or(0),
+                                mtime_nanos: meta.as_ref().and_then(meta_mtime_nanos),
                                 path: p,
                             });
                             emitted += 1;
@@ -454,7 +498,7 @@ pub fn spawn_image_scan_seeded(
     plan: Option<(Vec<ScanEvent>, std::collections::HashSet<PathBuf>)>,
 ) -> std::sync::mpsc::Receiver<ScanEvent> {
     let (tx, rx) = std::sync::mpsc::sync_channel(SCAN_QUEUE_CAP);
-    std::thread::spawn(move || {
+    spawn_background(move || {
         walk_images_seeded(&paths, recursive, filter.as_ref(), max, plan, &mut |ev| {
             let _ = tx.send(ev);
         });
@@ -495,6 +539,16 @@ pub fn collect_images_limited(
         return Err(anyhow!("{e}"));
     }
     Ok(files)
+}
+
+/// mtime in nanos since the epoch from already-fetched metadata — `None`
+/// when the timestamp is unavailable or predates the epoch.
+fn meta_mtime_nanos(meta: &fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
 }
 
 /// Folded content signature from already-fetched metadata — identical to
@@ -683,9 +737,15 @@ fn rename_status(rc: i32, source: &Path, dest: &Path) -> std::io::Result<bool> {
         return Ok(true);
     }
     let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ENOSYS) {
-        // Kernel/sandbox without renameat2 — degrade to check-then-
-        // rename (small race window, same as the pre-atomic behavior).
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS) | Some(libc::EINVAL)
+    ) {
+        // Kernel/sandbox without renameat2 (ENOSYS), or a filesystem
+        // that rejects the RENAME_NOREPLACE flag outright — FUSE mounts
+        // (Veracrypt/exFAT/NTFS-3G) and some network filesystems answer
+        // EINVAL here. Degrade to check-then-rename (small race window,
+        // same as the pre-atomic behavior).
         return rename_fallback(source, dest);
     }
     // EEXIST is the documented collision errno; a destination that

@@ -28,6 +28,19 @@ use crate::{
 
 use self::{canvas::Canvas, loader::Loader, saver::Saver};
 
+/// Per-path listing data captured from scan events — the live `-o` sort's
+/// key source, so re-sorting mid-scan never touches the filesystem.
+#[derive(Clone, Copy)]
+struct ScanMeta {
+    bytes: u64,
+    mtime: Option<u128>,
+}
+
+/// Minimum interval between mid-scan re-sorts — the sort is O(n log n)
+/// on the UI thread, so it runs a few times a second at most while the
+/// scan keeps delivering files.
+const LIVE_SORT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[derive(Debug, Clone)]
 pub struct AppOptions {
     pub dry_run: bool,
@@ -70,6 +83,10 @@ pub struct ImageCropperApp {
     pub deleted_files: usize,
     pub total_deleted_bytes: u64,
     pub exit_summary_printed: bool,
+    /// Set once we send `ViewportCommand::Close` ourselves — the command
+    /// comes back as `close_requested()` next frame, and `logic` must not
+    /// veto our own close with `CancelClose`.
+    pub close_sent: bool,
     pub embedded: bool,
     /// Set when the app is embedded in the album view and the user asked to
     /// leave crop mode (Esc, or after the image list completed).
@@ -79,6 +96,10 @@ pub struct ImageCropperApp {
     /// Streaming directory scan (background); `None` once complete.
     pub scan_rx: Option<std::sync::mpsc::Receiver<crate::fs_utils::ScanEvent>>,
     pub scan_done: bool,
+    /// Size/mtime per scanned path — feeds [`Self::live_sort_files`].
+    scan_meta: std::collections::HashMap<PathBuf, ScanMeta>,
+    /// Last mid-scan re-sort — throttles [`Self::live_sort_files`].
+    last_live_sort: std::time::Instant,
     scan_order: crate::cli::SortOrder,
     scan_inverse: bool,
     /// Dedupe set for scan-discovered paths (overlapping roots, resaves).
@@ -148,11 +169,14 @@ impl ImageCropperApp {
             deleted_files: 0,
             total_deleted_bytes: 0,
             exit_summary_printed: false,
+            close_sent: false,
             embedded: options.embedded,
             exit_to_album: false,
             force_delete: options.force_delete,
             scan_done: scan_rx.is_none(),
             scan_rx,
+            scan_meta: std::collections::HashMap::new(),
+            last_live_sort: std::time::Instant::now(),
             scan_order,
             scan_inverse,
             files_seen,
@@ -164,17 +188,51 @@ impl ImageCropperApp {
     }
 
     /// Pull newly discovered paths from the background scan (deduped).
-    /// When the stream ends the final `-o` ordering is applied once,
-    /// keeping the current image anchored by path.
+    /// While the scan runs, orders that need no filesystem access are
+    /// re-applied periodically ([`Self::live_sort_files`]) so advancing
+    /// always walks the sorted sequence; the final `-o` ordering is
+    /// applied once when the stream ends, keeping the current image
+    /// anchored by path.
     fn drain_scan(&mut self) {
         let mut done = false;
+        let mut added = false;
         if let Some(rx) = &self.scan_rx {
             loop {
                 match rx.try_recv() {
-                    Ok(crate::fs_utils::ScanEvent::Found { path: p, .. })
-                    | Ok(crate::fs_utils::ScanEvent::Cached { path: p, .. }) => {
+                    Ok(crate::fs_utils::ScanEvent::Found {
+                        path: p,
+                        bytes,
+                        mtime_nanos,
+                        ..
+                    }) => {
+                        self.scan_meta.insert(
+                            p.clone(),
+                            ScanMeta {
+                                bytes,
+                                mtime: mtime_nanos,
+                            },
+                        );
                         if self.files_seen.insert(p.clone()) {
                             self.files.push(p);
+                            added = true;
+                        }
+                    }
+                    Ok(crate::fs_utils::ScanEvent::Cached {
+                        path: p, bytes, ..
+                    }) => {
+                        self.scan_meta.insert(
+                            p.clone(),
+                            ScanMeta {
+                                bytes,
+                                // files.pack records carry no mtime —
+                                // `modified` sorts these as unknown until
+                                // the final stat-based pass.
+                                mtime: None,
+                            },
+                        );
+                        if self.files_seen.insert(p.clone()) {
+                            self.files.push(p);
+                            added = true;
                         }
                     }
                     Ok(crate::fs_utils::ScanEvent::Error(e)) => {
@@ -197,6 +255,58 @@ impl ImageCropperApp {
                 if let Some(i) = self.files.iter().position(|p| p == &cur) {
                     self.current_index = i;
                 }
+            }
+        } else if added
+            && self.live_sortable()
+            && self.last_live_sort.elapsed() >= LIVE_SORT_INTERVAL
+        {
+            self.live_sort_files();
+            self.last_live_sort = std::time::Instant::now();
+        }
+    }
+
+    /// Orders maintainable during the scan without extra filesystem I/O —
+    /// every sort key already arrived with the scan event. `exif*` needs
+    /// file reads and `randomize` is meaningless mid-stream (same
+    /// exemption as `--serve`), so both keep the end-of-scan sort.
+    fn live_sortable(&self) -> bool {
+        use crate::cli::SortOrder as S;
+        matches!(
+            self.scan_order,
+            S::Filename | S::Size | S::SizeAsc | S::SizeDesc | S::Modified
+        )
+    }
+
+    /// Re-apply the `-o` order to the partial file list, keeping the
+    /// current image anchored by path — the user keeps their place while
+    /// "next" walks the sorted sequence instead of filesystem order.
+    /// Mirrors [`crate::cli::sort_files`] key semantics, sourced from
+    /// scan-event metadata rather than fresh stats.
+    fn live_sort_files(&mut self) {
+        use crate::cli::SortOrder as S;
+        let cur = self.current_path().map(Path::to_path_buf);
+        let meta = &self.scan_meta;
+        match self.scan_order {
+            S::Filename => self.files.sort(),
+            // None sorts first — same as `Option<SystemTime>` in
+            // `sort_files` (unreadable/unknown-mtime files lead).
+            S::Modified => self
+                .files
+                .sort_by_cached_key(|p| meta.get(p).and_then(|m| m.mtime)),
+            S::Size | S::SizeAsc => self
+                .files
+                .sort_by_cached_key(|p| meta.get(p).map(|m| m.bytes).unwrap_or(0)),
+            S::SizeDesc => self.files.sort_by_cached_key(|p| {
+                std::cmp::Reverse(meta.get(p).map(|m| m.bytes).unwrap_or(0))
+            }),
+            _ => {}
+        }
+        if self.scan_inverse && self.scan_order != S::Randomize {
+            self.files.reverse();
+        }
+        if let Some(cur) = cur {
+            if let Some(i) = self.files.iter().position(|p| p == &cur) {
+                self.current_index = i;
             }
         }
     }
@@ -236,6 +346,7 @@ impl ImageCropperApp {
             return;
         }
         self.print_exit_summary();
+        self.close_sent = true;
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
@@ -759,9 +870,22 @@ impl ImageCropperApp {
 }
 
 impl App for ImageCropperApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
+        // Window close (X / Alt+F4) takes the ESC path in `ui`: veto the
+        // immediate close so queued saves/deletes can drain on the
+        // "remaining" screen instead of dying with the window. Runs in
+        // `logic` so it also applies while the window is hidden. Our own
+        // `ViewportCommand::Close` surfaces as `close_requested` too —
+        // never veto that or shutdown deadlocks on a black screen.
+        if !self.close_sent && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
         let ctx = &ui.ctx().clone();
         let render_state = frame.wgpu_render_state();
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
 
         self.loader.update();
 
@@ -892,6 +1016,9 @@ impl App for ImageCropperApp {
                     });
                 });
             });
+            if close_requested {
+                self.finished = true;
+            }
             return;
         }
 
@@ -919,7 +1046,7 @@ impl App for ImageCropperApp {
                             }
                         }
                         ui.add_space(10.0);
-                        if ui.button("Quit").clicked() {
+                        if ui.button("Quit").clicked() || close_requested {
                             self.finished = true;
                         }
                     });
@@ -930,7 +1057,7 @@ impl App for ImageCropperApp {
 
         let keys = Self::handle_keyboard(ctx);
 
-        if keys.escape {
+        if keys.escape || close_requested {
             if !self.canvas.selections.is_empty() {
                 self.canvas.clear();
                 self.status = "Selection cleared".into();

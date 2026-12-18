@@ -112,7 +112,12 @@ pub fn spawn(state: Arc<ServerState>, scan: ScanArgs) {
                 scan.max_files,
                 Some((seeds, skip)),
                 &mut |ev| match ev {
-                    crate::fs_utils::ScanEvent::Found { path, bytes, sig } => {
+                    crate::fs_utils::ScanEvent::Found {
+                        path,
+                        bytes,
+                        sig,
+                        ..
+                    } => {
                         files.push(path.clone());
                         sigs.insert(path.clone(), sig);
                         hints.insert(path, (0, 0, bytes, sig));

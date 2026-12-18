@@ -42,11 +42,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
     },
-    thread,
     time::{Duration, Instant},
 };
 
-use crate::fs_utils::{adaptive_pool::ScaleController, previews::ReadJob};
+use crate::fs_utils::{adaptive_pool::ScaleController, previews::ReadJob, spawn_background};
 
 /// Paths staged between the feeder and the read workers. Listing can run
 /// this far ahead of the reads; `PathBuf` jobs are small, so an item cap
@@ -390,7 +389,7 @@ impl<R: Send + 'static> ThumbPipeline<R> {
         let backlog = self.backlog.clone();
         let jobs = self.jobs.clone();
         let cancelled = self.cancelled.clone();
-        thread::spawn(move || loop {
+        spawn_background(move || loop {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
@@ -441,7 +440,7 @@ impl<R: Send + 'static> ThumbPipeline<R> {
         let read = self.read.clone();
         let cancelled = self.cancelled.clone();
         let worker_alive = alive.clone();
-        thread::spawn(move || loop {
+        spawn_background(move || loop {
             if cancelled.load(Ordering::Relaxed) || !worker_alive.load(Ordering::Relaxed) {
                 return;
             }
@@ -489,7 +488,7 @@ impl<R: Send + 'static> ThumbPipeline<R> {
         let compute = self.compute.clone();
         let cancelled = self.cancelled.clone();
         let worker_alive = alive.clone();
-        thread::spawn(move || loop {
+        spawn_background(move || loop {
             if cancelled.load(Ordering::Relaxed) || !worker_alive.load(Ordering::Relaxed) {
                 return;
             }

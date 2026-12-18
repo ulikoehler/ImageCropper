@@ -1276,7 +1276,9 @@ pub fn spawn_scan_feeder(state: &Arc<ServerState>, stream: crate::cli::ScanStrea
         let mut last_report = t0;
         loop {
             let timed_out = match stream.rx.recv_timeout(FLUSH) {
-                Ok(ScanEvent::Found { path, bytes, sig }) => {
+                Ok(ScanEvent::Found {
+                    path, bytes, sig, ..
+                }) => {
                     // Feed the preview pipeline immediately — listing →
                     // read → compute run as parallel stages, so waiting
                     // for this file's manifest upsert would serialize

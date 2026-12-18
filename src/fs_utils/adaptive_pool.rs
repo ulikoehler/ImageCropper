@@ -32,7 +32,6 @@ use std::{
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -370,7 +369,7 @@ impl<R: Send + 'static> AdaptivePool<R> {
             let alive_flag = alive.clone();
             let cancelled = self.cancelled.clone();
             workers.push((id, alive));
-            thread::spawn(move || loop {
+            crate::fs_utils::spawn_background(move || loop {
                 if !alive_flag.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                     break;
                 }

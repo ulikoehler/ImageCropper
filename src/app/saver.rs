@@ -4,7 +4,6 @@ use std::{
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
-    thread,
 };
 
 use anyhow::{anyhow, Result};
@@ -48,7 +47,7 @@ impl Saver {
     }
 
     fn spawn_saver_thread(rx: Arc<Mutex<Receiver<SaveRequest>>>, tx: Sender<SaveStatus>) {
-        thread::spawn(move || {
+        crate::fs_utils::spawn_background(move || {
             loop {
                 let req = {
                     let Ok(lock) = rx.lock() else { break };
