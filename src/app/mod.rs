@@ -513,6 +513,9 @@ impl ImageCropperApp {
                                 if let Some(p) = self.files.get_mut(self.current_index) {
                                     *p = output_path.clone();
                                 }
+                                // Keep a running scan from re-adding the
+                                // output as a duplicate entry.
+                                self.files_seen.insert(output_path.clone());
                                 self.status = format!(
                                     "Converting {} to {}...",
                                     output_path.display(),
@@ -751,6 +754,8 @@ impl ImageCropperApp {
         if let Some(p) = self.files.get_mut(self.current_index) {
             *p = output_path.clone();
         }
+        // Keep a running scan from re-adding the output as a duplicate.
+        self.files_seen.insert(output_path.clone());
 
         // Skip to next image immediately
         self.advance(ctx, render_state);
@@ -902,13 +907,17 @@ impl App for ImageCropperApp {
             let _ = self.load_current_image(ctx, render_state);
         }
 
-        // Preload next 64 images
+        // Preload next 64 images — skip outputs whose save is still in
+        // flight: the path is already in `files` but doesn't exist on
+        // disk until the saver renames it into place.
         if self.image.is_some() {
             let start = self.current_index + 1;
             let end = (start + 64).min(self.files.len());
             for i in start..end {
                 if let Some(path) = self.files.get(i) {
-                    self.loader.load_image(path.clone());
+                    if !self.saver.is_pending(path) {
+                        self.loader.load_image(path.clone());
+                    }
                 }
             }
         }
@@ -924,6 +933,23 @@ impl App for ImageCropperApp {
                 Ok(()) => {
                     if let Some((original, new)) = sizes {
                         self.conversion_stats.record(original, new);
+                        // Feed the live sort a size for the output path —
+                        // mtime stays unknown until the final stat pass.
+                        self.scan_meta.insert(
+                            path.clone(),
+                            ScanMeta {
+                                bytes: new,
+                                mtime: None,
+                            },
+                        );
+                    }
+                    // The output now exists — any earlier load attempt
+                    // (e.g. navigating back mid-save) may have failed.
+                    self.loader.clear_failed(&path);
+                    if self.image.is_none()
+                        && self.current_path() == Some(path.as_path())
+                    {
+                        let _ = self.load_current_image(ctx, render_state);
                     }
 
                     if self.verbose {

@@ -1,5 +1,6 @@
 use std::{
-    path::PathBuf,
+    collections::HashSet,
+    path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
@@ -26,6 +27,9 @@ pub struct Saver {
     save_tx: Sender<SaveRequest>,
     save_status_rx: Receiver<SaveStatus>,
     pub pending_saves: Vec<PathBuf>,
+    /// Mirror of `pending_saves` for O(1) membership tests — the preload
+    /// loop asks this every frame for every queued path.
+    pending_set: HashSet<PathBuf>,
 }
 
 impl Saver {
@@ -43,6 +47,7 @@ impl Saver {
             save_tx,
             save_status_rx,
             pending_saves: Vec::new(),
+            pending_set: HashSet::new(),
         }
     }
 
@@ -226,8 +231,16 @@ impl Saver {
         });
     }
 
+    /// True while `path` is queued for or undergoing a save — the output
+    /// file doesn't exist yet (original is moved aside, encode runs), so
+    /// readers must not touch it.
+    pub fn is_pending(&self, path: &Path) -> bool {
+        self.pending_set.contains(path)
+    }
+
     pub fn queue_save(&mut self, request: SaveRequest) -> Result<()> {
         self.pending_saves.push(request.path.clone());
+        self.pending_set.insert(request.path.clone());
         self.save_tx
             .send(request)
             .map_err(|e| anyhow!("Failed to send save request: {}", e))
@@ -239,6 +252,7 @@ impl Saver {
             if let Some(idx) = self.pending_saves.iter().position(|p| *p == status.path) {
                 self.pending_saves.remove(idx);
             }
+            self.pending_set.remove(&status.path);
             let sizes = match (status.original_size, status.new_size) {
                 (Some(original), Some(new)) => Some((original, new)),
                 _ => None,

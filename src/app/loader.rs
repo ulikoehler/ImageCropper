@@ -12,12 +12,17 @@ use std::{
 use crate::image_utils::{decode_image_bytes, resize_to_fit, PreloadedImage};
 
 pub struct Loader {
-    preload_rx: Receiver<PreloadedImage>,
+    preload_rx: Receiver<(PathBuf, Option<PreloadedImage>)>,
     path_tx: Sender<PathBuf>,
     pub cache: HashMap<PathBuf, PreloadedImage>,
     pub history: VecDeque<PreloadedImage>,
     pub loading_active: bool,
     pub pending: HashSet<PathBuf>,
+    /// Paths whose last load attempt failed (missing file, decode error).
+    /// Keeps `load_image` from retrying them every frame — without this a
+    /// transient ENOENT would spam the log forever, and without clearing
+    /// `pending` on failure the path would be wedged for the session.
+    failed: HashSet<PathBuf>,
 }
 
 impl Default for Loader {
@@ -36,6 +41,7 @@ impl Loader {
             history: VecDeque::with_capacity(10),
             loading_active: false,
             pending: HashSet::new(),
+            failed: HashSet::new(),
         }
     }
 
@@ -48,14 +54,15 @@ impl Loader {
             history: VecDeque::with_capacity(10),
             loading_active: false,
             pending: HashSet::new(),
+            failed: HashSet::new(),
         }
     }
 
     fn spawn_preloader(
         device: Option<wgpu::Device>,
         queue: Option<wgpu::Queue>,
-    ) -> (Receiver<PreloadedImage>, Sender<PathBuf>) {
-        let (preload_tx, preload_rx) = mpsc::channel();
+    ) -> (Receiver<(PathBuf, Option<PreloadedImage>)>, Sender<PathBuf>) {
+        let (preload_tx, preload_rx) = mpsc::channel::<(PathBuf, Option<PreloadedImage>)>();
         let (path_tx, path_rx) = mpsc::channel::<PathBuf>();
 
         let path_rx = Arc::new(Mutex::new(path_rx));
@@ -154,17 +161,20 @@ impl Loader {
 
                                     let load_duration = start.elapsed();
                                     if preload_tx
-                                        .send(PreloadedImage {
-                                            path,
-                                            image,
-                                            color_image: None,
-                                            texture,
-                                            load_duration,
-                                            read_duration,
-                                            decode_duration,
-                                            resize_duration,
-                                            texture_gen_duration,
-                                        })
+                                        .send((
+                                            path.clone(),
+                                            Some(PreloadedImage {
+                                                path,
+                                                image,
+                                                color_image: None,
+                                                texture,
+                                                load_duration,
+                                                read_duration,
+                                                decode_duration,
+                                                resize_duration,
+                                                texture_gen_duration,
+                                            }),
+                                        ))
                                         .is_err()
                                     {
                                         break;
@@ -172,11 +182,13 @@ impl Loader {
                                 }
                                 Err(err) => {
                                     eprintln!("Failed to decode {}: {err:#}", path.display());
+                                    let _ = preload_tx.send((path, None));
                                 }
                             }
                         }
                         Err(err) => {
                             eprintln!("Failed to read {}: {err:#}", path.display());
+                            let _ = preload_tx.send((path, None));
                         }
                     }
                 }
@@ -186,17 +198,33 @@ impl Loader {
     }
 
     pub fn load_image(&mut self, path: PathBuf) {
-        if self.cache.contains_key(&path) || self.pending.contains(&path) {
+        if self.cache.contains_key(&path)
+            || self.pending.contains(&path)
+            || self.failed.contains(&path)
+        {
             return;
         }
         self.pending.insert(path.clone());
         let _ = self.path_tx.send(path);
     }
 
+    /// Forget a recorded failure so the next `load_image` retries — used
+    /// when a save completes and the output file now exists.
+    pub fn clear_failed(&mut self, path: &std::path::Path) {
+        self.failed.remove(path);
+    }
+
     pub fn update(&mut self) {
-        while let Ok(entry) = self.preload_rx.try_recv() {
-            self.pending.remove(&entry.path);
-            self.cache.insert(entry.path.clone(), entry);
+        while let Ok((path, entry)) = self.preload_rx.try_recv() {
+            self.pending.remove(&path);
+            match entry {
+                Some(image) => {
+                    self.cache.insert(path, image);
+                }
+                None => {
+                    self.failed.insert(path);
+                }
+            }
         }
     }
 
