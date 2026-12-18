@@ -249,13 +249,13 @@ impl ImageCropperApp {
         if done {
             self.scan_rx = None;
             self.scan_done = true;
-            let cur = self.current_path().map(Path::to_path_buf);
-            crate::cli::sort_files(&mut self.files, self.scan_order, self.scan_inverse);
-            if let Some(cur) = cur {
-                if let Some(i) = self.files.iter().position(|p| p == &cur) {
-                    self.current_index = i;
-                }
-            }
+            // Final authoritative sort — again only the unprocessed
+            // tail: the images at/before `current_index` are history
+            // and must not renumber or reshuffle under the user.
+            let floor = (self.current_index + 1).min(self.files.len());
+            let mut tail = self.files.split_off(floor);
+            crate::cli::sort_files(&mut tail, self.scan_order, self.scan_inverse);
+            self.files.extend(tail);
         } else if added
             && self.live_sortable()
             && self.last_live_sort.elapsed() >= LIVE_SORT_INTERVAL
@@ -277,37 +277,31 @@ impl ImageCropperApp {
         )
     }
 
-    /// Re-apply the `-o` order to the partial file list, keeping the
-    /// current image anchored by path — the user keeps their place while
-    /// "next" walks the sorted sequence instead of filesystem order.
-    /// Mirrors [`crate::cli::sort_files`] key semantics, sourced from
-    /// scan-event metadata rather than fresh stats.
+    /// Re-apply the `-o` order to the unprocessed tail of the file list
+    /// (`current_index + 1..`) — the images at/before the cursor are
+    /// history and stay frozen, so the user's position never renumbers
+    /// and late-arriving large files always land *ahead* of them in the
+    /// queue. Mirrors [`crate::cli::sort_files`] key semantics, sourced
+    /// from scan-event metadata rather than fresh stats.
     fn live_sort_files(&mut self) {
         use crate::cli::SortOrder as S;
-        let cur = self.current_path().map(Path::to_path_buf);
+        let floor = (self.current_index + 1).min(self.files.len());
         let meta = &self.scan_meta;
+        let tail = &mut self.files[floor..];
         match self.scan_order {
-            S::Filename => self.files.sort(),
+            S::Filename => tail.sort(),
             // None sorts first — same as `Option<SystemTime>` in
             // `sort_files` (unreadable/unknown-mtime files lead).
-            S::Modified => self
-                .files
-                .sort_by_cached_key(|p| meta.get(p).and_then(|m| m.mtime)),
-            S::Size | S::SizeAsc => self
-                .files
+            S::Modified => tail.sort_by_cached_key(|p| meta.get(p).and_then(|m| m.mtime)),
+            S::Size | S::SizeAsc => tail
                 .sort_by_cached_key(|p| meta.get(p).map(|m| m.bytes).unwrap_or(0)),
-            S::SizeDesc => self.files.sort_by_cached_key(|p| {
+            S::SizeDesc => tail.sort_by_cached_key(|p| {
                 std::cmp::Reverse(meta.get(p).map(|m| m.bytes).unwrap_or(0))
             }),
             _ => {}
         }
         if self.scan_inverse && self.scan_order != S::Randomize {
-            self.files.reverse();
-        }
-        if let Some(cur) = cur {
-            if let Some(i) = self.files.iter().position(|p| p == &cur) {
-                self.current_index = i;
-            }
+            tail.reverse();
         }
     }
 
