@@ -5,7 +5,6 @@ use std::{
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
-    thread,
     time::Instant,
 };
 
@@ -69,13 +68,16 @@ impl Loader {
         let device = device.map(Arc::new);
         let queue = queue.map(Arc::new);
 
-        for _ in 0..16 {
+        // Fewer workers than cores, all deprioritized: they only get
+        // CPU the UI thread isn't using, which is what keeps dragging
+        // fluid while big images decode in the background.
+        for _ in 0..8 {
             let path_rx = path_rx.clone();
             let preload_tx = preload_tx.clone();
             let device = device.clone();
             let queue = queue.clone();
 
-            thread::spawn(move || {
+            crate::fs_utils::spawn_background(move || {
                 loop {
                     let path = {
                         let Ok(rx) = path_rx.lock() else { break };

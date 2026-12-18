@@ -944,12 +944,12 @@ impl App for ImageCropperApp {
             let _ = self.load_current_image(ctx, render_state);
         }
 
-        // Preload next 64 images — skip outputs whose save is still in
+        // Preload next 32 images — skip outputs whose save is still in
         // flight: the path is already in `files` but doesn't exist on
         // disk until the saver renames it into place.
         if self.image.is_some() {
             let start = self.current_index + 1;
-            let end = (start + 64).min(self.files.len());
+            let end = (start + 32).min(self.files.len());
             for i in start..end {
                 if let Some(path) = self.files.get(i) {
                     if !self.saver.is_pending(path) {
