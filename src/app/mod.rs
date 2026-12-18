@@ -104,6 +104,9 @@ pub struct ImageCropperApp {
     scan_inverse: bool,
     /// Dedupe set for scan-discovered paths (overlapping roots, resaves).
     files_seen: std::collections::HashSet<PathBuf>,
+    /// Set once the current image's load has failed — drives the error
+    /// status/text so a bad file doesn't look like it's still loading.
+    image_load_failed: bool,
 }
 
 impl ImageCropperApp {
@@ -180,6 +183,7 @@ impl ImageCropperApp {
             scan_order,
             scan_inverse,
             files_seen,
+            image_load_failed: false,
         };
         if !app.files.is_empty() {
             app.load_current_image(ctx, Some(wgpu_render_state))?;
@@ -359,6 +363,7 @@ impl ImageCropperApp {
             .current_path()
             .ok_or_else(|| anyhow!("No images remaining"))?
             .to_path_buf();
+        self.image_load_failed = false;
 
         if let Some(preloaded) = self.loader.get_from_cache(&path) {
             if self.benchmark {
@@ -421,18 +426,28 @@ impl ImageCropperApp {
             // Not in cache, start loading if not already
             self.image = None;
             self.texture = None;
-            self.status = format!(
-                "Loading {} ({}/{})",
-                path.display(),
-                self.current_index + 1,
-                self.files.len()
-            );
+            if self.loader.is_failed(&path) {
+                self.image_load_failed = true;
+                self.status = format!(
+                    "Failed to load {} ({}/{})",
+                    path.display(),
+                    self.current_index + 1,
+                    self.files.len()
+                );
+            } else {
+                self.status = format!(
+                    "Loading {} ({}/{})",
+                    path.display(),
+                    self.current_index + 1,
+                    self.files.len()
+                );
 
-            if !self.loader.loading_active {
-                self.loader.loading_active = true;
+                if !self.loader.loading_active {
+                    self.loader.loading_active = true;
+                }
+
+                self.loader.load_image(path.clone());
             }
-
-            self.loader.load_image(path.clone());
         }
 
         if self.benchmark {
@@ -588,6 +603,7 @@ impl ImageCropperApp {
                     println!("[Benchmark] History HIT for {}", entry.path.display());
                 }
                 self.current_index = prev_index;
+                self.image_load_failed = false;
                 self.image_size =
                     egui::Vec2::new(entry.image.width() as f32, entry.image.height() as f32);
                 self.canvas.clear();
@@ -980,11 +996,21 @@ impl App for ImageCropperApp {
             return;
         }
 
-        // If image is not loaded, check if it arrived in cache
+        // If image is not loaded, check if it arrived in cache — or if
+        // the load failed, surface the error once instead of sitting on
+        // "Loading…" forever.
         if self.image.is_none() {
             if let Some(path) = self.current_path().map(Path::to_path_buf) {
                 if self.loader.cache.contains_key(&path) {
                     let _ = self.load_current_image(ctx, render_state);
+                } else if self.loader.is_failed(&path) && !self.image_load_failed {
+                    self.image_load_failed = true;
+                    self.status = format!(
+                        "Failed to load {} ({}/{})",
+                        path.display(),
+                        self.current_index + 1,
+                        self.files.len()
+                    );
                 }
             }
         }
@@ -1220,12 +1246,24 @@ impl App for ImageCropperApp {
                     self.canvas.handle_pointer(&image_response, &metrics, self.image_size, ctx);
                     self.canvas.draw(ui, &painter, &metrics, self.image_size);
                 } else {
+                    let failed = self
+                        .current_path()
+                        .map(|p| self.loader.is_failed(p))
+                        .unwrap_or(false);
                     painter.text(
                         response.rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Loading...",
+                        if failed {
+                            "Failed to load"
+                        } else {
+                            "Loading..."
+                        },
                         egui::FontId::proportional(24.0),
-                        Color32::WHITE,
+                        if failed {
+                            Color32::LIGHT_RED
+                        } else {
+                            Color32::WHITE
+                        },
                     );
                 }
             }

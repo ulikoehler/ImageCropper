@@ -214,6 +214,12 @@ impl Loader {
         self.failed.remove(path);
     }
 
+    /// Whether the last load attempt for `path` failed — the UI uses this
+    /// to show an error instead of an endless "Loading…".
+    pub fn is_failed(&self, path: &std::path::Path) -> bool {
+        self.failed.contains(path)
+    }
+
     pub fn update(&mut self) {
         while let Ok((path, entry)) = self.preload_rx.try_recv() {
             self.pending.remove(&path);
