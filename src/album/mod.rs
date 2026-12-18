@@ -47,7 +47,20 @@ const IN_FLIGHT_PER_THREAD: usize = 8;
 /// change hitches the UI, so stale layouts are reused for up to this
 /// long. Once idle, any change rebuilds on the next frame.
 const LAYOUT_REBUILD_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(150);
+    std::time::Duration::from_millis(400);
+/// Cap on entries holding a decoded-but-not-yet-textured thumbnail.
+/// Each one is up to 256²×4 B ≈ 260 KB of resident RAM and colors are
+/// only consumed when their tile is painted, so without a bound a big
+/// album hoards gigabytes (44k images ≈ 10 GB) — memory pressure that
+/// stalls the whole desktop mid-scan. The fill loop stops enqueuing
+/// when this plus the in-flight queue is reached; visible tiles are
+/// always enqueued regardless.
+const RESIDENT_COLOR_CAP: usize = 2048;
+/// Minimum interval between `drop_entries` applications — each one is
+/// O(n) (positions rebuild), so batches of permanent failures arriving
+/// frame after frame must coalesce instead of stalling the UI.
+const DROP_APPLY_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(500);
 /// Scan events drained per frame — a `files.pack` flood must not turn
 /// one frame into a multi-hundred-ms stall; the rest wait for next frame.
 const SCAN_DRAIN_BUDGET: usize = 2048;
@@ -89,6 +102,9 @@ struct Entry {
     failed: bool,
     /// Byte size from the scan walker (0 when unknown).
     bytes: u64,
+    /// Mtime from the scan walker — the end-of-scan `modified` sort
+    /// uses it instead of re-statting every file on the UI thread.
+    mtime: Option<u128>,
     /// Folded content signature from the scan (0 when unknown) — lets a
     /// preview cache hit skip the source stat on slow mounts.
     sig: u64,
@@ -104,6 +120,7 @@ impl Entry {
             full_color: None,
             failed: false,
             bytes,
+            mtime: None,
             sig: 0,
         }
     }
@@ -220,6 +237,14 @@ pub struct AlbumApp {
     loaded_count: usize,
     /// Entries holding a GPU texture — gates the eviction sweep.
     texture_count: usize,
+    /// Entries holding a decoded thumbnail awaiting GPU upload —
+    /// backpressure for the preview fill loop ([`RESIDENT_COLOR_CAP`]).
+    color_count: usize,
+    /// Undeliverable-preview paths awaiting the next throttled
+    /// [`Self::drop_entries`] application.
+    pending_drops: Vec<PathBuf>,
+    /// When `drop_entries` last ran — throttles the O(n) pass.
+    last_drop_apply: std::time::Instant,
     /// Last off-screen texture eviction sweep — throttles the O(n) pass.
     last_evict_scan: std::time::Instant,
     /// Drag-select mode (`sequence` default / `rubber-band`).
@@ -294,6 +319,9 @@ impl AlbumApp {
             last_layout_build: std::time::Instant::now(),
             loaded_count: 0,
             texture_count: 0,
+            color_count: 0,
+            pending_drops: Vec::new(),
+            last_drop_apply: std::time::Instant::now(),
             last_evict_scan: std::time::Instant::now(),
             mouse_select: options.mouse_select,
             force_delete: options.force_delete,
@@ -331,7 +359,7 @@ impl AlbumApp {
     /// per-frame state in sync: load/texture counters, byte prefix sums
     /// and the layout cache.
     fn retain_except(&mut self, remove: &std::collections::HashSet<PathBuf>) {
-        let (mut loaded, mut tex) = (0usize, 0usize);
+        let (mut loaded, mut tex, mut colors) = (0usize, 0usize, 0usize);
         for e in self.entries.iter().filter(|e| remove.contains(&e.path)) {
             if e.texture.is_some() || e.color.is_some() || e.failed {
                 loaded += 1;
@@ -339,10 +367,14 @@ impl AlbumApp {
             if e.texture.is_some() {
                 tex += 1;
             }
+            if e.color.is_some() {
+                colors += 1;
+            }
         }
         self.entries.retain(|e| !remove.contains(&e.path));
         self.loaded_count -= loaded;
         self.texture_count -= tex;
+        self.color_count -= colors;
         self.byte_prefix = Self::build_byte_prefix(&self.entries);
         self.layout_cache = None;
     }
@@ -382,13 +414,17 @@ impl AlbumApp {
                 }
                 match rx.try_recv() {
                     Ok(ScanEvent::Found {
-                        path, bytes, sig, ..
+                        path,
+                        bytes,
+                        sig,
+                        mtime_nanos,
                     }) => {
                         budget -= 1;
                         if !self.positions.contains_key(&path) {
                             self.positions.insert(path.clone(), self.entries.len());
                             let mut e = Entry::new(path, bytes);
                             e.sig = sig;
+                            e.mtime = mtime_nanos;
                             self.byte_prefix
                                 .push(self.byte_prefix[self.byte_prefix.len() - 1] + bytes);
                             self.entries.push(e);
@@ -455,15 +491,37 @@ impl AlbumApp {
         let focus_path = self.entries.get(self.focus).map(|e| e.path.clone());
         let anchor_path = self.entries.get(self.anchor).map(|e| e.path.clone());
 
-        let mut paths: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
-        sort_files(&mut paths, self.scan_order, self.scan_inverse);
-
-        let mut by_path: HashMap<PathBuf, Entry> = self
-            .entries
-            .drain(..)
-            .map(|e| (e.path.clone(), e))
-            .collect();
-        self.entries = paths.iter().filter_map(|p| by_path.remove(p)).collect();
+        // Sort the entries in place using scan-time metadata — `sort_files`
+        // would stat every file once on the UI thread, which on a network
+        // mount with tens of thousands of images freezes the GUI for tens
+        // of seconds. Only `exif*` (which needs file reads no matter
+        // what) keeps the path-based pass.
+        use crate::cli::SortOrder as S;
+        match self.scan_order {
+            S::Filename => self.entries.sort_by(|a, b| a.path.cmp(&b.path)),
+            S::Randomize => {
+                use rand::seq::SliceRandom;
+                self.entries.shuffle(&mut rand::rng());
+            }
+            S::Size | S::SizeAsc => self.entries.sort_by_key(|e| e.bytes),
+            S::SizeDesc => self.entries.sort_by_key(|e| std::cmp::Reverse(e.bytes)),
+            S::Modified => self.entries.sort_by_key(|e| e.mtime),
+            S::Exif | S::ExifAsc | S::ExifDesc => {
+                let mut paths: Vec<PathBuf> =
+                    self.entries.iter().map(|e| e.path.clone()).collect();
+                // Inverse is applied uniformly below — don't double-apply.
+                sort_files(&mut paths, self.scan_order, false);
+                let mut by_path: HashMap<PathBuf, Entry> = self
+                    .entries
+                    .drain(..)
+                    .map(|e| (e.path.clone(), e))
+                    .collect();
+                self.entries = paths.iter().filter_map(|p| by_path.remove(p)).collect();
+            }
+        }
+        if self.scan_inverse && self.scan_order != S::Randomize {
+            self.entries.reverse();
+        }
         self.byte_prefix = Self::build_byte_prefix(&self.entries);
         self.layout_cache = None;
         self.rebuild_index();
@@ -535,6 +593,9 @@ impl AlbumApp {
             };
             match result.image {
                 Some(image) => {
+                    if self.entries[idx].color.is_none() {
+                        self.color_count += 1;
+                    }
                     let entry = &mut self.entries[idx];
                     let [w, h] = image.size;
                     if h > 0 {
@@ -545,17 +606,31 @@ impl AlbumApp {
                     self.loaded_count += 1;
                 }
                 None => {
+                    self.entries[idx].failed = true;
+                    self.loaded_count += 1;
                     if result.permanent {
+                        // Marked failed above so the fill loop stops
+                        // re-requesting it while the drop waits out the
+                        // throttle.
                         undeliverable.push(result.path.clone());
-                    } else {
-                        self.entries[idx].failed = true;
-                        self.loaded_count += 1;
                     }
                 }
             }
         }
+        // Permanent failures coalesce into `pending_drops` and apply at
+        // most every DROP_APPLY_INTERVAL — each application rebuilds the
+        // positions index in O(n), so scanning a directory full of
+        // undecodable files (trash folders!) would otherwise stall the
+        // UI frame after frame.
         if !undeliverable.is_empty() {
-            self.drop_entries(undeliverable);
+            self.pending_drops.extend(undeliverable);
+        }
+        if !self.pending_drops.is_empty()
+            && self.last_drop_apply.elapsed() >= DROP_APPLY_INTERVAL
+        {
+            let drops = std::mem::take(&mut self.pending_drops);
+            self.last_drop_apply = std::time::Instant::now();
+            self.drop_entries(drops);
         }
 
         for result in self.deleter.poll() {
@@ -649,10 +724,15 @@ impl AlbumApp {
         let mut steps = 0;
         // The probe budget keeps this O(1) per frame in steady state —
         // without it the scan runs to `n` whenever `pending < cap`,
-        // taxing every frame even after all previews are loaded.
+        // taxing every frame even after all previews are loaded. The
+        // resident-color term is memory backpressure: decoded thumbs
+        // awaiting GPU upload are up to ~260 KB each and are only freed
+        // when painted, so filling past the cap would hoard gigabytes
+        // on big albums.
         while steps < n
             && steps < ENQUEUE_SCAN_BUDGET
             && self.thumbnailer.pending.len() < cap
+            && self.color_count + self.thumbnailer.pending.len() < RESIDENT_COLOR_CAP
         {
             if self.enqueue_cursor >= n {
                 self.enqueue_cursor = 0;
@@ -870,6 +950,9 @@ impl AlbumApp {
                 }
                 if old.texture.is_some() {
                     self.texture_count -= 1;
+                }
+                if old.color.is_some() {
+                    self.color_count -= 1;
                 }
                 self.entries[idx].aspect = old.aspect;
                 self.byte_prefix = Self::build_byte_prefix(&self.entries);
@@ -1222,6 +1305,7 @@ impl AlbumApp {
                             if entry.texture.is_none() && uploads_left > 0 {
                                 if let Some(color) = entry.color.take() {
                                     uploads_left -= 1;
+                                    self.color_count -= 1;
                                     entry.texture = Some(ctx.load_texture(
                                         format!("thumb-{}", i),
                                         color,

@@ -200,8 +200,14 @@ impl ImageCropperApp {
     fn drain_scan(&mut self) {
         let mut done = false;
         let mut added = false;
+        // Bound per-frame work: a `files.pack` flood delivers thousands
+        // of events at once and must not stall a frame for hundreds of ms.
+        let mut budget = 2048usize;
         if let Some(rx) = &self.scan_rx {
             loop {
+                if budget == 0 {
+                    break;
+                }
                 match rx.try_recv() {
                     Ok(crate::fs_utils::ScanEvent::Found {
                         path: p,
@@ -209,6 +215,7 @@ impl ImageCropperApp {
                         mtime_nanos,
                         ..
                     }) => {
+                        budget -= 1;
                         self.scan_meta.insert(
                             p.clone(),
                             ScanMeta {
@@ -224,6 +231,7 @@ impl ImageCropperApp {
                     Ok(crate::fs_utils::ScanEvent::Cached {
                         path: p, bytes, ..
                     }) => {
+                        budget -= 1;
                         self.scan_meta.insert(
                             p.clone(),
                             ScanMeta {
@@ -240,6 +248,7 @@ impl ImageCropperApp {
                         }
                     }
                     Ok(crate::fs_utils::ScanEvent::Error(e)) => {
+                        budget -= 1;
                         eprintln!("scan: {e}")
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -256,10 +265,17 @@ impl ImageCropperApp {
             // Final authoritative sort — again only the unprocessed
             // tail: the images at/before `current_index` are history
             // and must not renumber or reshuffle under the user.
-            let floor = (self.current_index + 1).min(self.files.len());
-            let mut tail = self.files.split_off(floor);
-            crate::cli::sort_files(&mut tail, self.scan_order, self.scan_inverse);
-            self.files.extend(tail);
+            if self.live_sortable() {
+                // Scan-event metadata gives the same keys `sort_files`
+                // would stat for, without thousands of filesystem
+                // round-trips on the UI thread.
+                self.live_sort_files();
+            } else {
+                let floor = (self.current_index + 1).min(self.files.len());
+                let mut tail = self.files.split_off(floor);
+                crate::cli::sort_files(&mut tail, self.scan_order, self.scan_inverse);
+                self.files.extend(tail);
+            }
         } else if added
             && self.live_sortable()
             && self.last_live_sort.elapsed() >= LIVE_SORT_INTERVAL
