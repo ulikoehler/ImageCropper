@@ -387,6 +387,37 @@ pub fn sort_files(files: &mut Vec<PathBuf>, order: SortOrder, inverse: bool) {
     }
 }
 
+/// Spawn a background worker that computes the EXIF-sorted order of
+/// `paths`. Key extraction reads every file — minutes of IO on a network
+/// mount — so this must never run on a UI thread. Keys are extracted in
+/// parallel over a few deprioritized scoped threads; the returned
+/// receiver yields the fully sorted path list exactly once.
+pub fn spawn_exif_sort(paths: Vec<PathBuf>, descending: bool) -> Receiver<Vec<PathBuf>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::fs_utils::spawn_background(move || {
+        let mut keyed: Vec<(Option<(u32, u32, u32, u32, u32, u32)>, PathBuf)> =
+            paths.into_iter().map(|p| (None, p)).collect();
+        if !keyed.is_empty() {
+            let threads = 8.min(keyed.len());
+            let chunk = keyed.len().div_ceil(threads);
+            std::thread::scope(|s| {
+                for c in keyed.chunks_mut(chunk) {
+                    s.spawn(move || {
+                        crate::fs_utils::deprioritize_thread();
+                        for (k, p) in c.iter_mut() {
+                            *k = exif_datetime_key(p);
+                        }
+                    });
+                }
+            });
+        }
+        keyed.sort_by(|(a, _), (b, _)| exif_cmp(a, b, descending));
+        let sorted: Vec<PathBuf> = keyed.into_iter().map(|(_, p)| p).collect();
+        let _ = tx.send(sorted);
+    });
+    rx
+}
+
 /// Compare two optional EXIF keys; files without EXIF data always sort last.
 pub(crate) fn exif_cmp(
     a: &Option<(u32, u32, u32, u32, u32, u32)>,

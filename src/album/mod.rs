@@ -18,7 +18,7 @@ use eframe::{
 
 use crate::{
     app::{AppOptions, ImageCropperApp},
-    cli::{sort_files, ScanStream, SortOrder},
+    cli::{ScanStream, SortOrder},
     fs_utils::{
         format_deletion_summary, format_move_summary, format_signed_size, format_size, ScanEvent,
     },
@@ -224,6 +224,16 @@ pub struct AlbumApp {
     drag_range: Option<(usize, usize)>,
     /// Last computed justified layout — see [`LayoutCache`].
     layout_cache: Option<LayoutCache>,
+    /// In-flight background layout pass — carries the inputs it was
+    /// computed for so a stale result simply re-triggers the next pass
+    /// instead of corrupting anything.
+    layout_job: Option<
+        std::sync::mpsc::Receiver<(f32, f32, usize, u64, JustifiedLayout)>,
+    >,
+    /// In-flight background EXIF sort dispatched at scan completion —
+    /// key extraction reads every file, so it must not run on the UI
+    /// thread; entries stay in scan order until it lands.
+    exif_sort_job: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     /// Bumped on every entry-aspect mutation — the layout cache key.
     aspect_version: u64,
     /// When the last layout rebuild ran — throttles rebuilds while the
@@ -315,6 +325,8 @@ impl AlbumApp {
             drag_active: false,
             drag_range: None,
             layout_cache: None,
+            layout_job: None,
+            exif_sort_job: None,
             aspect_version: 0,
             last_layout_build: std::time::Instant::now(),
             loaded_count: 0,
@@ -475,14 +487,9 @@ impl AlbumApp {
         }
     }
 
-    /// Apply the final sort once scanning completes. Tiles appear in
-    /// discovery order during the scan; this reorders them per `-o` while
-    /// preserving entry state and remapping selection/focus by path.
-    fn resort_after_scan(&mut self) {
-        if self.entries.is_empty() {
-            self.status = "Scan complete — no images found".into();
-            return;
-        }
+    /// Snapshot of the index-keyed UI state, keyed by path instead —
+    /// used across reorders (final scan sort, background EXIF sort).
+    fn positional_ids(&self) -> (BTreeSet<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
         let sel_paths: BTreeSet<PathBuf> = self
             .selected
             .iter()
@@ -490,13 +497,62 @@ impl AlbumApp {
             .collect();
         let focus_path = self.entries.get(self.focus).map(|e| e.path.clone());
         let anchor_path = self.entries.get(self.anchor).map(|e| e.path.clone());
+        (sel_paths, focus_path, anchor_path)
+    }
+
+    /// Shared post-reorder finalization: derived state rebuild plus
+    /// selection/focus/anchor remapping by path.
+    fn finalize_reorder(
+        &mut self,
+        sel_paths: &BTreeSet<PathBuf>,
+        focus_path: &Option<PathBuf>,
+        anchor_path: &Option<PathBuf>,
+    ) {
+        self.byte_prefix = Self::build_byte_prefix(&self.entries);
+        self.layout_cache = None;
+        self.rebuild_index();
+        self.reset_drag();
+        self.selected = sel_paths
+            .iter()
+            .filter_map(|p| self.positions.get(p).copied())
+            .collect();
+        if let Some(p) = focus_path {
+            self.focus = self.positions.get(p).copied().unwrap_or(0);
+        }
+        if let Some(p) = anchor_path {
+            self.anchor = self.positions.get(p).copied().unwrap_or(0);
+        }
+    }
+
+    /// Apply the final sort once scanning completes. Tiles appear in
+    /// discovery order during the scan; this reorders them per `-o` while
+    /// preserving entry state and remapping selection/focus by path.
+    fn resort_after_scan(&mut self) {
+        use crate::cli::SortOrder as S;
+        if self.entries.is_empty() {
+            self.status = "Scan complete — no images found".into();
+            return;
+        }
+        // EXIF key extraction reads every file — minutes of IO on a
+        // network mount — so it runs on a background worker; entries
+        // stay in scan order (fully usable) until the result lands.
+        if matches!(self.scan_order, S::Exif | S::ExifAsc | S::ExifDesc) {
+            let descending = self.scan_order == S::ExifDesc;
+            let paths: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
+            self.exif_sort_job = Some(crate::cli::spawn_exif_sort(paths, descending));
+            self.status = format!(
+                "Scan complete — {} images, sorting by EXIF…",
+                self.entries.len()
+            );
+            return;
+        }
+
+        let (sel_paths, focus_path, anchor_path) = self.positional_ids();
 
         // Sort the entries in place using scan-time metadata — `sort_files`
         // would stat every file once on the UI thread, which on a network
         // mount with tens of thousands of images freezes the GUI for tens
-        // of seconds. Only `exif*` (which needs file reads no matter
-        // what) keeps the path-based pass.
-        use crate::cli::SortOrder as S;
+        // of seconds.
         match self.scan_order {
             S::Filename => self.entries.sort_by(|a, b| a.path.cmp(&b.path)),
             S::Randomize => {
@@ -506,36 +562,38 @@ impl AlbumApp {
             S::Size | S::SizeAsc => self.entries.sort_by_key(|e| e.bytes),
             S::SizeDesc => self.entries.sort_by_key(|e| std::cmp::Reverse(e.bytes)),
             S::Modified => self.entries.sort_by_key(|e| e.mtime),
-            S::Exif | S::ExifAsc | S::ExifDesc => {
-                let mut paths: Vec<PathBuf> =
-                    self.entries.iter().map(|e| e.path.clone()).collect();
-                // Inverse is applied uniformly below — don't double-apply.
-                sort_files(&mut paths, self.scan_order, false);
-                let mut by_path: HashMap<PathBuf, Entry> = self
-                    .entries
-                    .drain(..)
-                    .map(|e| (e.path.clone(), e))
-                    .collect();
-                self.entries = paths.iter().filter_map(|p| by_path.remove(p)).collect();
-            }
+            S::Exif | S::ExifAsc | S::ExifDesc => unreachable!("handled above"),
         }
         if self.scan_inverse && self.scan_order != S::Randomize {
             self.entries.reverse();
         }
-        self.byte_prefix = Self::build_byte_prefix(&self.entries);
-        self.layout_cache = None;
-        self.rebuild_index();
-        self.reset_drag();
-        self.selected = sel_paths
-            .iter()
-            .filter_map(|p| self.positions.get(p).copied())
+        self.finalize_reorder(&sel_paths, &focus_path, &anchor_path);
+        self.status = format!("Scan complete — {} images", self.entries.len());
+    }
+
+    /// Apply the background EXIF sort result. Entries unknown to the
+    /// sorter (none in practice — the scan is done) keep their relative
+    /// order at the end; selection/focus/anchor remap by path as usual.
+    fn apply_exif_order(&mut self, sorted: Vec<PathBuf>) {
+        let (sel_paths, focus_path, anchor_path) = self.positional_ids();
+        let cap = self.entries.len();
+        let mut by_path: HashMap<PathBuf, Entry> = self
+            .entries
+            .drain(..)
+            .map(|e| (e.path.clone(), e))
             .collect();
-        if let Some(p) = &focus_path {
-            self.focus = self.positions.get(p).copied().unwrap_or(0);
+        let mut new_entries = Vec::with_capacity(cap);
+        for p in &sorted {
+            if let Some(e) = by_path.remove(p) {
+                new_entries.push(e);
+            }
         }
-        if let Some(p) = &anchor_path {
-            self.anchor = self.positions.get(p).copied().unwrap_or(0);
+        new_entries.extend(by_path.into_values());
+        self.entries = new_entries;
+        if self.scan_inverse {
+            self.entries.reverse();
         }
+        self.finalize_reorder(&sel_paths, &focus_path, &anchor_path);
         self.status = format!("Scan complete — {} images", self.entries.len());
     }
 
@@ -997,6 +1055,16 @@ impl AlbumApp {
         self.drain_scan();
         self.drain_results();
 
+        // Background EXIF sort dispatched at scan completion — apply it
+        // the frame it lands.
+        if let Some(rx) = self.exif_sort_job.take() {
+            match rx.try_recv() {
+                Ok(sorted) => self.apply_exif_order(sorted),
+                Err(TryRecvError::Empty) => self.exif_sort_job = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+
         // Keep polling so a Ctrl-C is noticed even on an idle grid.
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
         if crate::fs_utils::sigint_received() && !self.is_exiting {
@@ -1050,46 +1118,76 @@ impl AlbumApp {
             let x_off = (width - layout_width) / 2.0;
             let row_height = (self.base_height * self.zoom).clamp(24.0, 2048.0);
             // The layout only depends on the aspect sequence, content
-            // width and row height. While the scan/previews stream in,
-            // aspects change every frame — rebuilding the O(n) layout
-            // each time hitches the UI, so a stale layout is reused for
-            // up to LAYOUT_REBUILD_INTERVAL; once idle, any change
-            // rebuilds on the next frame.
-            let layout = match self.layout_cache.as_ref() {
-                Some(c)
-                    if c.width.to_bits() == layout_width.to_bits()
-                        && c.row_height.to_bits() == row_height.to_bits()
-                        && c.len == self.entries.len()
-                        && c.aspect_version == self.aspect_version =>
-                {
-                    c.layout.clone()
+            // width and row height. The O(n) pass runs on a background
+            // worker (one in flight at a time) so it never hitches the
+            // UI; results are keyed by the inputs they were computed
+            // for, so a stale one simply re-triggers the next pass.
+            // While a scan/previews stream in, dispatches are throttled
+            // to LAYOUT_REBUILD_INTERVAL and the previous layout is
+            // reused meanwhile.
+            if let Some(rx) = self.layout_job.take() {
+                match rx.try_recv() {
+                    Ok((w, h, len, av, done)) => {
+                        self.layout_cache = Some(LayoutCache {
+                            width: w,
+                            row_height: h,
+                            len,
+                            aspect_version: av,
+                            layout: Rc::new(done),
+                        });
+                    }
+                    Err(TryRecvError::Empty) => self.layout_job = Some(rx),
+                    Err(TryRecvError::Disconnected) => {}
                 }
-                Some(c)
-                    if (!self.scan_done
-                        || !self.thumbnailer.pending.is_empty())
-                        && self.last_layout_build.elapsed()
-                            < LAYOUT_REBUILD_INTERVAL =>
-                {
-                    c.layout.clone()
-                }
-                _ => {
+            }
+            let cache_hit = self.layout_cache.as_ref().is_some_and(|c| {
+                c.width.to_bits() == layout_width.to_bits()
+                    && c.row_height.to_bits() == row_height.to_bits()
+                    && c.len == self.entries.len()
+                    && c.aspect_version == self.aspect_version
+            });
+            let layout = if cache_hit {
+                self.layout_cache.as_ref().unwrap().layout.clone()
+            } else {
+                let loading =
+                    !self.scan_done || !self.thumbnailer.pending.is_empty();
+                let throttle_ok =
+                    self.last_layout_build.elapsed() >= LAYOUT_REBUILD_INTERVAL;
+                if self.layout_job.is_none() && (!loading || throttle_ok) {
                     let aspects: Vec<f32> =
                         self.entries.iter().map(|e| e.aspect).collect();
-                    let layout = Rc::new(layout_justified(
-                        &aspects,
-                        layout_width,
-                        row_height,
-                        TILE_GAP,
-                    ));
-                    self.layout_cache = Some(LayoutCache {
-                        width: layout_width,
-                        row_height,
-                        len: self.entries.len(),
-                        aspect_version: self.aspect_version,
-                        layout: layout.clone(),
+                    let len = self.entries.len();
+                    let av = self.aspect_version;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    crate::fs_utils::spawn_background(move || {
+                        let layout =
+                            layout_justified(&aspects, layout_width, row_height, TILE_GAP);
+                        let _ = tx.send((layout_width, row_height, len, av, layout));
                     });
+                    self.layout_job = Some(rx);
                     self.last_layout_build = std::time::Instant::now();
-                    layout
+                }
+                match self.layout_cache.as_ref() {
+                    Some(c) => c.layout.clone(),
+                    None => {
+                        // First-ever layout — compute inline once.
+                        let aspects: Vec<f32> =
+                            self.entries.iter().map(|e| e.aspect).collect();
+                        let layout = Rc::new(layout_justified(
+                            &aspects,
+                            layout_width,
+                            row_height,
+                            TILE_GAP,
+                        ));
+                        self.layout_cache = Some(LayoutCache {
+                            width: layout_width,
+                            row_height,
+                            len: self.entries.len(),
+                            aspect_version: self.aspect_version,
+                            layout: layout.clone(),
+                        });
+                        layout
+                    }
                 }
             };
 

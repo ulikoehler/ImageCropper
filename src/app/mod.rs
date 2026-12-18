@@ -16,8 +16,7 @@ use wgpu;
 use crate::{
     fs_utils::{
         format_deletion_summary, format_overall_summary, format_savings_summary, format_size,
-        move_with_unique_name, prepare_dir, previews::remove_previews_for, ConversionStats,
-        TRASH_DIR,
+        ConversionStats, TRASH_DIR,
     },
     image_utils::{
         build_output_image, combine_crops, to_color_image, OutputFormat, PreloadedImage,
@@ -107,6 +106,12 @@ pub struct ImageCropperApp {
     /// Set once the current image's load has failed — drives the error
     /// status/text so a bad file doesn't look like it's still loading.
     image_load_failed: bool,
+    /// Background trash/unlink queue for `delete_current` — lazy so a
+    /// session without deletes spawns no workers. Shutdown drains it.
+    deleter: Option<crate::album::deleter::Deleter>,
+    /// In-flight background EXIF sort of the unprocessed tail — key
+    /// extraction reads every file, so it must not run on the UI thread.
+    exif_sort_job: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
 }
 
 impl ImageCropperApp {
@@ -184,6 +189,8 @@ impl ImageCropperApp {
             scan_inverse,
             files_seen,
             image_load_failed: false,
+            deleter: None,
+            exif_sort_job: None,
         };
         if !app.files.is_empty() {
             app.load_current_image(ctx, Some(wgpu_render_state))?;
@@ -270,6 +277,21 @@ impl ImageCropperApp {
                 // would stat for, without thousands of filesystem
                 // round-trips on the UI thread.
                 self.live_sort_files();
+            } else if matches!(
+                self.scan_order,
+                crate::cli::SortOrder::Exif
+                    | crate::cli::SortOrder::ExifAsc
+                    | crate::cli::SortOrder::ExifDesc
+            ) {
+                // EXIF key extraction reads every file — backgrounded;
+                // the tail keeps scan order until the result is spliced
+                // in (see `ui`).
+                let floor = (self.current_index + 1).min(self.files.len());
+                let descending = self.scan_order == crate::cli::SortOrder::ExifDesc;
+                self.exif_sort_job = Some(crate::cli::spawn_exif_sort(
+                    self.files[floor..].to_vec(),
+                    descending,
+                ));
             } else {
                 let floor = (self.current_index + 1).min(self.files.len());
                 let mut tail = self.files.split_off(floor);
@@ -472,9 +494,17 @@ impl ImageCropperApp {
         Ok(())
     }
 
+    /// Saves plus queued trash/unlink jobs still in flight — shutdown
+    /// and the Esc force-exit logic gate on this so a slow network-mount
+    /// rename can't be killed mid-move.
+    fn pending_background(&self) -> usize {
+        self.saver.pending_saves.len()
+            + self.deleter.as_ref().map(|d| d.pending.len()).unwrap_or(0)
+    }
+
     fn request_shutdown(&mut self, ctx: &egui::Context) {
         self.finished = true;
-        if self.saver.pending_saves.is_empty() {
+        if self.pending_background() == 0 {
             self.finalize_shutdown(ctx);
         }
     }
@@ -684,39 +714,20 @@ impl ImageCropperApp {
             return;
         }
 
-        // record deletion statistics
-        if let Ok(meta) = std::fs::metadata(&path) {
-            self.deleted_files += 1;
-            self.total_deleted_bytes = self.total_deleted_bytes.saturating_add(meta.len());
-            if self.verbose {
-                let msg = format!("Deleted {} ({})", path.display(), format_size(meta.len()));
-                println!("{}", msg);
-                self.status = msg.clone();
-            }
-        }
-
-        if self.force_delete {
-            if let Err(err) = std::fs::remove_file(&path) {
-                self.status = format!("Failed to delete: {err:#}");
-                return;
-            }
-        } else {
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            let Ok(target_dir) = prepare_dir(parent, TRASH_DIR) else {
-                self.status = "Unable to prepare trash directory".into();
-                return;
-            };
-            if let Err(err) = move_with_unique_name(&path, &target_dir) {
-                self.status = format!("Failed to delete: {err:#}");
-                return;
-            }
-        }
-        remove_previews_for(&path);
+        // The actual deletion (stat, trash mkdir, rename/unlink, preview
+        // purge) runs on the background deleter pool — on network mounts
+        // each of those syscalls can take milliseconds to seconds, and
+        // the UI must not block on them. Statistics/verbose output happen
+        // when the completion is polled in `ui`. The entry leaves the
+        // list immediately so the user can keep working.
+        self.deleter
+            .get_or_insert_with(|| crate::album::deleter::Deleter::new(4, self.force_delete))
+            .queue(path.clone());
 
         self.status = if self.force_delete {
-            format!("Deleted {}", path.display())
+            format!("Deleting {} in background...", path.display())
         } else {
-            format!("Moved {} to {}", path.display(), TRASH_DIR)
+            format!("Moving {} to {} in background...", path.display(), TRASH_DIR)
         };
         self.canvas.clear();
         self.loader.cache.remove(&path);
@@ -948,6 +959,62 @@ impl App for ImageCropperApp {
             }
         }
 
+        // Background EXIF tail sort — splice when it lands. Paths that
+        // left the tail meanwhile (advances/deletes) are filtered out,
+        // so the frozen past stays untouched.
+        if let Some(rx) = self.exif_sort_job.take() {
+            match rx.try_recv() {
+                Ok(sorted) => {
+                    let floor = (self.current_index + 1).min(self.files.len());
+                    let tail_set: std::collections::HashSet<&PathBuf> =
+                        self.files[floor..].iter().collect();
+                    let ordered: Vec<PathBuf> =
+                        sorted.into_iter().filter(|p| tail_set.contains(p)).collect();
+                    // Scan is done and only the frozen prefix ever gets
+                    // path-swapped, so `ordered` covers exactly the
+                    // current tail.
+                    debug_assert_eq!(ordered.len(), self.files.len() - floor);
+                    for (i, p) in ordered.into_iter().enumerate() {
+                        self.files[floor + i] = p;
+                    }
+                    if self.scan_inverse {
+                        self.files[floor..].reverse();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.exif_sort_job = Some(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+
+        // Check for deletion completions — statistics and verbose output
+        // land here since the actual trash/unlink runs on the pool.
+        if let Some(deleter) = self.deleter.as_mut() {
+            for result in deleter.poll() {
+                match result.result {
+                    Ok(bytes) => {
+                        self.deleted_files += 1;
+                        self.total_deleted_bytes =
+                            self.total_deleted_bytes.saturating_add(bytes);
+                        if self.verbose {
+                            let msg = format!(
+                                "Deleted {} ({})",
+                                result.path.display(),
+                                format_size(bytes)
+                            );
+                            println!("{}", msg);
+                            self.status = msg;
+                        }
+                    }
+                    Err(err) => {
+                        let msg =
+                            format!("Failed to delete {}: {err:#}", result.path.display());
+                        eprintln!("{}", msg);
+                        self.status = msg;
+                    }
+                }
+            }
+        }
+
         // Check for save completions
         for (path, result, sizes) in self.saver.check_completions() {
             match result {
@@ -1007,7 +1074,7 @@ impl App for ImageCropperApp {
             }
         }
 
-        if self.exit_attempt_count > 0 && self.saver.pending_saves.is_empty() {
+        if self.exit_attempt_count > 0 && self.pending_background() == 0 {
             self.request_shutdown(ctx);
             return;
         }
@@ -1036,7 +1103,7 @@ impl App for ImageCropperApp {
         }
 
         if self.is_exiting {
-            if self.saver.pending_saves.is_empty() {
+            if self.pending_background() == 0 {
                 self.finalize_shutdown(ctx);
             } else {
                 if !self.windowed_mode_set {
@@ -1049,7 +1116,7 @@ impl App for ImageCropperApp {
                         ui.vertical_centered(|ui| {
                             ui.heading(format!(
                                 "Finishing background tasks... ({} remaining)",
-                                self.saver.pending_saves.len()
+                                self.pending_background()
                             ));
                             ui.add_space(8.0);
                             ui.label(self.conversion_summary());
@@ -1089,11 +1156,11 @@ impl App for ImageCropperApp {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.heading("All images processed!");
-                        if !self.saver.pending_saves.is_empty() {
+                        if self.pending_background() > 0 {
                             ui.add_space(10.0);
                             ui.label(format!(
                                 "Processing {} images...",
-                                self.saver.pending_saves.len()
+                                self.pending_background()
                             ));
                         }
                         ui.add_space(10.0);
@@ -1125,7 +1192,7 @@ impl App for ImageCropperApp {
                 self.status = "Selection cleared".into();
                 self.exit_attempt_count = 0;
             } else {
-                if self.saver.pending_saves.is_empty() {
+                if self.pending_background() == 0 {
                     self.request_shutdown(ctx);
                     return;
                 } else {
