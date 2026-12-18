@@ -42,6 +42,22 @@ const MAX_TEXTURES: usize = 1500;
 const MAX_TEX_UPLOADS_PER_FRAME: usize = 24;
 /// How many thumbnail jobs may be in flight at once per worker thread.
 const IN_FLIGHT_PER_THREAD: usize = 8;
+/// While the scan or previews are still streaming in, entry aspects
+/// change constantly — rebuilding the O(n) justified layout on every
+/// change hitches the UI, so stale layouts are reused for up to this
+/// long. Once idle, any change rebuilds on the next frame.
+const LAYOUT_REBUILD_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(150);
+/// Scan events drained per frame — a `files.pack` flood must not turn
+/// one frame into a multi-hundred-ms stall; the rest wait for next frame.
+const SCAN_DRAIN_BUDGET: usize = 2048;
+/// Sequential preview-enqueue probes per frame — bounds the fill scan
+/// when most entries already have previews (the idle tax).
+const ENQUEUE_SCAN_BUDGET: usize = 512;
+/// Minimum interval between off-screen texture eviction sweeps — the
+/// sweep is O(n), so it runs occasionally rather than every frame.
+const EVICT_SCAN_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(250);
 
 const ZOOM_STEP: f32 = 1.1;
 const WIDTH_STEP: f32 = 1.25;
@@ -96,12 +112,14 @@ impl Entry {
 /// Cached [`JustifiedLayout`]: the layout depends only on the aspect
 /// sequence, content width and row height — all captured here — so a
 /// drag that changes none of them reuses the previous pass instead of
-/// paying an O(n) layout + allocation every frame.
+/// paying an O(n) layout + allocation every frame. `aspect_version` is
+/// bumped on every aspect mutation, replacing a per-frame O(n)
+/// fingerprint.
 struct LayoutCache {
     width: f32,
     row_height: f32,
     len: usize,
-    fingerprint: u64,
+    aspect_version: u64,
     layout: Rc<JustifiedLayout>,
 }
 
@@ -189,6 +207,21 @@ pub struct AlbumApp {
     drag_range: Option<(usize, usize)>,
     /// Last computed justified layout — see [`LayoutCache`].
     layout_cache: Option<LayoutCache>,
+    /// Bumped on every entry-aspect mutation — the layout cache key.
+    aspect_version: u64,
+    /// When the last layout rebuild ran — throttles rebuilds while the
+    /// scan/previews stream aspects in continuously.
+    last_layout_build: std::time::Instant,
+    /// Prefix sums of `entries[].bytes` (`byte_prefix[i]` = total of the
+    /// first `i` entries) — O(1) byte totals for drag-range selections.
+    byte_prefix: Vec<u64>,
+    /// Entries currently in "loaded" state (texture, pending upload, or
+    /// failed) — maintained incrementally so `top_line` stays O(1).
+    loaded_count: usize,
+    /// Entries holding a GPU texture — gates the eviction sweep.
+    texture_count: usize,
+    /// Last off-screen texture eviction sweep — throttles the O(n) pass.
+    last_evict_scan: std::time::Instant,
     /// Drag-select mode (`sequence` default / `rubber-band`).
     mouse_select: crate::cli::MouseSelectMode,
     /// `--force-delete`: unlink instead of moving to `.imagecropper-trash`.
@@ -208,8 +241,10 @@ impl AlbumApp {
             Some(s) => (Some(s.rx), s.order, s.inverse),
             None => (None, SortOrder::Filename, false),
         };
+        let entry_count = files.len();
         Self {
             entries: files.into_iter().map(|p| Entry::new(p, 0)).collect(),
+            byte_prefix: vec![0; entry_count + 1],
             positions: HashMap::new(),
             thumbnailer: Thumbnailer::new(parallel),
             deleter: Deleter::new(destructive_parallel, options.force_delete),
@@ -255,6 +290,11 @@ impl AlbumApp {
             drag_active: false,
             drag_range: None,
             layout_cache: None,
+            aspect_version: 0,
+            last_layout_build: std::time::Instant::now(),
+            loaded_count: 0,
+            texture_count: 0,
+            last_evict_scan: std::time::Instant::now(),
             mouse_select: options.mouse_select,
             force_delete: options.force_delete,
             painted: Vec::new(),
@@ -276,15 +316,35 @@ impl AlbumApp {
             .collect();
     }
 
-    /// Cheap fingerprint of the aspect sequence — the layout cache key.
-    /// FNV-1a over the aspect bit patterns: O(n) but allocation-free and
-    /// far cheaper than the layout pass it guards.
-    fn aspects_fingerprint(&self) -> u64 {
-        let mut fp = 0xcbf29ce484222325u64;
-        for e in &self.entries {
-            fp = (fp ^ u64::from(e.aspect.to_bits())).wrapping_mul(0x100000001b3);
+    /// `byte_prefix[i]` = sum of `entries[..i].bytes` — O(1) byte totals
+    /// for range selections in `top_line`.
+    fn build_byte_prefix(entries: &[Entry]) -> Vec<u64> {
+        let mut prefix = Vec::with_capacity(entries.len() + 1);
+        prefix.push(0);
+        for e in entries {
+            prefix.push(prefix[prefix.len() - 1] + e.bytes);
         }
-        fp
+        prefix
+    }
+
+    /// Drop every entry whose path is in `remove`, keeping the derived
+    /// per-frame state in sync: load/texture counters, byte prefix sums
+    /// and the layout cache.
+    fn retain_except(&mut self, remove: &std::collections::HashSet<PathBuf>) {
+        let (mut loaded, mut tex) = (0usize, 0usize);
+        for e in self.entries.iter().filter(|e| remove.contains(&e.path)) {
+            if e.texture.is_some() || e.color.is_some() || e.failed {
+                loaded += 1;
+            }
+            if e.texture.is_some() {
+                tex += 1;
+            }
+        }
+        self.entries.retain(|e| !remove.contains(&e.path));
+        self.loaded_count -= loaded;
+        self.texture_count -= tex;
+        self.byte_prefix = Self::build_byte_prefix(&self.entries);
+        self.layout_cache = None;
     }
 
     /// Materialize a live drag range into `selected` — on release, or
@@ -312,16 +372,25 @@ impl AlbumApp {
     /// When the stream ends, the final `-o` ordering is applied once.
     fn drain_scan(&mut self) {
         let mut done = false;
+        // Bound per-frame work: a `files.pack` flood delivers thousands
+        // of events at once and must not stall a frame for hundreds of ms.
+        let mut budget = SCAN_DRAIN_BUDGET;
         if let Some(rx) = &self.scan_rx {
             loop {
+                if budget == 0 {
+                    break;
+                }
                 match rx.try_recv() {
                     Ok(ScanEvent::Found {
                         path, bytes, sig, ..
                     }) => {
+                        budget -= 1;
                         if !self.positions.contains_key(&path) {
                             self.positions.insert(path.clone(), self.entries.len());
                             let mut e = Entry::new(path, bytes);
                             e.sig = sig;
+                            self.byte_prefix
+                                .push(self.byte_prefix[self.byte_prefix.len() - 1] + bytes);
                             self.entries.push(e);
                         }
                     }
@@ -332,6 +401,7 @@ impl AlbumApp {
                         bytes,
                         sig,
                     }) => {
+                        budget -= 1;
                         if !self.positions.contains_key(&path) {
                             self.positions.insert(path.clone(), self.entries.len());
                             let mut e = Entry::new(path, bytes);
@@ -342,10 +412,13 @@ impl AlbumApp {
                             if w != 0 && h != 0 {
                                 e.aspect = w as f32 / h as f32;
                             }
+                            self.byte_prefix
+                                .push(self.byte_prefix[self.byte_prefix.len() - 1] + bytes);
                             self.entries.push(e);
                         }
                     }
                     Ok(ScanEvent::Error(e)) => {
+                        budget -= 1;
                         self.scan_errors += 1;
                         if self.verbose {
                             eprintln!("scan: {e}");
@@ -391,6 +464,8 @@ impl AlbumApp {
             .map(|e| (e.path.clone(), e))
             .collect();
         self.entries = paths.iter().filter_map(|p| by_path.remove(p)).collect();
+        self.byte_prefix = Self::build_byte_prefix(&self.entries);
+        self.layout_cache = None;
         self.rebuild_index();
         self.reset_drag();
         self.selected = sel_paths
@@ -464,14 +539,17 @@ impl AlbumApp {
                     let [w, h] = image.size;
                     if h > 0 {
                         entry.aspect = w as f32 / h as f32;
+                        self.aspect_version += 1;
                     }
                     entry.color = Some(image);
+                    self.loaded_count += 1;
                 }
                 None => {
                     if result.permanent {
                         undeliverable.push(result.path.clone());
                     } else {
                         self.entries[idx].failed = true;
+                        self.loaded_count += 1;
                     }
                 }
             }
@@ -530,7 +608,7 @@ impl AlbumApp {
             .collect();
         let focus_path = self.entries.get(self.focus).map(|e| e.path.clone());
         let anchor_path = self.entries.get(self.anchor).map(|e| e.path.clone());
-        self.entries.retain(|e| !drop.contains(&e.path));
+        self.retain_except(&drop);
         self.rebuild_index();
         self.selected = sel_paths
             .iter()
@@ -569,7 +647,13 @@ impl AlbumApp {
         let n = self.entries.len();
         let cap = self.parallel * IN_FLIGHT_PER_THREAD;
         let mut steps = 0;
-        while steps < n && self.thumbnailer.pending.len() < cap {
+        // The probe budget keeps this O(1) per frame in steady state —
+        // without it the scan runs to `n` whenever `pending < cap`,
+        // taxing every frame even after all previews are loaded.
+        while steps < n
+            && steps < ENQUEUE_SCAN_BUDGET
+            && self.thumbnailer.pending.len() < cap
+        {
             if self.enqueue_cursor >= n {
                 self.enqueue_cursor = 0;
             }
@@ -684,9 +768,9 @@ impl AlbumApp {
             self.status = format!("Queued {} image(s) for deletion", paths.len());
         }
 
-        let remove: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        let remove: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
         let first_gone = targets.iter().min().copied().unwrap_or(0);
-        self.entries.retain(|e| !remove.contains(&e.path));
+        self.retain_except(&remove);
         self.selected.clear();
         self.reset_drag();
         self.rebuild_index();
@@ -731,9 +815,9 @@ impl AlbumApp {
             self.status = format!("Queued {} image(s) for moving", paths.len());
         }
 
-        let remove: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        let remove: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
         let first_gone = targets.iter().min().copied().unwrap_or(0);
-        self.entries.retain(|e| !remove.contains(&e.path));
+        self.retain_except(&remove);
         self.selected.clear();
         self.reset_drag();
         self.rebuild_index();
@@ -761,7 +845,7 @@ impl AlbumApp {
         };
         match resulting.first() {
             None => {
-                self.entries.remove(idx);
+                self.retain_except(&std::collections::HashSet::from([origin.to_path_buf()]));
                 self.selected.clear();
                 self.rebuild_index();
                 if !self.entries.is_empty() {
@@ -773,12 +857,22 @@ impl AlbumApp {
                 }
             }
             Some(new_path) if new_path != origin => {
-                let aspect = self.entries[idx].aspect;
-                let bytes = std::fs::metadata(&new_path).map(|m| m.len()).unwrap_or(0);
-                self.entries[idx] = Entry::new(new_path.clone(), bytes);
-                // Keep the old aspect as a first guess until the new
-                // thumbnail arrives so the layout doesn't jump.
-                self.entries[idx].aspect = aspect;
+                let bytes = std::fs::metadata(new_path).map(|m| m.len()).unwrap_or(0);
+                let old = std::mem::replace(
+                    &mut self.entries[idx],
+                    Entry::new(new_path.clone(), bytes),
+                );
+                // The fresh entry starts unloaded — drop the replaced
+                // entry's contributions and keep its aspect as a first
+                // guess so the layout doesn't jump.
+                if old.texture.is_some() || old.color.is_some() || old.failed {
+                    self.loaded_count -= 1;
+                }
+                if old.texture.is_some() {
+                    self.texture_count -= 1;
+                }
+                self.entries[idx].aspect = old.aspect;
+                self.byte_prefix = Self::build_byte_prefix(&self.entries);
                 self.rebuild_index();
             }
             _ => {}
@@ -795,21 +889,20 @@ impl AlbumApp {
     }
 
     /// Indices of tiles intersecting `clip` — the visible range is contiguous
-    /// because the layout fills rows left-to-right, top-to-bottom.
+    /// because the layout fills rows left-to-right, top-to-bottom. Rows are
+    /// y-ordered, so binary search finds the intersecting band in
+    /// O(log rows) instead of scanning every tile each frame.
     fn visible_range(layout: &JustifiedLayout, clip: Rect) -> Range<usize> {
-        let mut start = layout.tiles.len();
-        let mut end = 0usize;
-        for (i, tile) in layout.tiles.iter().enumerate() {
-            if tile.intersects(clip) {
-                start = start.min(i);
-                end = i + 1;
-            }
+        let rows = &layout.rows;
+        // Vertical scroll only: every tile's x-extent lies inside the
+        // clip, so a row can hold visible tiles iff its y-interval
+        // intersects the clip's — row granularity is exact.
+        let lo = rows.partition_point(|r| r.rect.bottom() <= clip.top());
+        let hi = lo + rows[lo..].partition_point(|r| r.rect.top() < clip.bottom());
+        if lo >= hi {
+            return 0..0;
         }
-        if end < start {
-            0..0
-        } else {
-            start..end
-        }
+        rows[lo].start..rows[hi - 1].end
     }
 
     pub fn update(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
@@ -874,16 +967,25 @@ impl AlbumApp {
             let x_off = (width - layout_width) / 2.0;
             let row_height = (self.base_height * self.zoom).clamp(24.0, 2048.0);
             // The layout only depends on the aspect sequence, content
-            // width and row height — reuse the last pass while they are
-            // unchanged (e.g. throughout a drag) instead of paying O(n)
-            // every frame.
-            let fingerprint = self.aspects_fingerprint();
-            let layout = match &self.layout_cache {
+            // width and row height. While the scan/previews stream in,
+            // aspects change every frame — rebuilding the O(n) layout
+            // each time hitches the UI, so a stale layout is reused for
+            // up to LAYOUT_REBUILD_INTERVAL; once idle, any change
+            // rebuilds on the next frame.
+            let layout = match self.layout_cache.as_ref() {
                 Some(c)
                     if c.width.to_bits() == layout_width.to_bits()
                         && c.row_height.to_bits() == row_height.to_bits()
                         && c.len == self.entries.len()
-                        && c.fingerprint == fingerprint =>
+                        && c.aspect_version == self.aspect_version =>
+                {
+                    c.layout.clone()
+                }
+                Some(c)
+                    if (!self.scan_done
+                        || !self.thumbnailer.pending.is_empty())
+                        && self.last_layout_build.elapsed()
+                            < LAYOUT_REBUILD_INTERVAL =>
                 {
                     c.layout.clone()
                 }
@@ -900,9 +1002,10 @@ impl AlbumApp {
                         width: layout_width,
                         row_height,
                         len: self.entries.len(),
-                        fingerprint,
+                        aspect_version: self.aspect_version,
                         layout: layout.clone(),
                     });
+                    self.last_layout_build = std::time::Instant::now();
                     layout
                 }
             };
@@ -1124,6 +1227,7 @@ impl AlbumApp {
                                         color,
                                         egui::TextureOptions::LINEAR,
                                     ));
+                                    self.texture_count += 1;
                                 }
                             }
                             entry.texture.as_ref().map(|t| t.id())
@@ -1210,12 +1314,16 @@ impl AlbumApp {
 
                     // Evict off-screen textures once the budget is exceeded;
                     // they reload from the on-disk cache when scrolled back.
-                    let texture_count =
-                        self.entries.iter().filter(|e| e.texture.is_some()).count();
-                    if texture_count > MAX_TEXTURES {
+                    // The sweep is O(n), so it runs at most every
+                    // EVICT_SCAN_INTERVAL while over budget.
+                    if self.texture_count > MAX_TEXTURES
+                        && self.last_evict_scan.elapsed() >= EVICT_SCAN_INTERVAL
+                    {
+                        self.last_evict_scan = std::time::Instant::now();
                         for (i, entry) in self.entries.iter_mut().enumerate() {
-                            if !new_visible.contains(&i) {
-                                entry.texture = None;
+                            if !new_visible.contains(&i) && entry.texture.take().is_some() {
+                                self.texture_count -= 1;
+                                self.loaded_count -= 1;
                             }
                         }
                     }
@@ -1391,11 +1499,7 @@ impl AlbumApp {
 
     fn top_line(&self) -> String {
         let total = self.entries.len();
-        let loaded = self
-            .entries
-            .iter()
-            .filter(|e| e.texture.is_some() || e.color.is_some() || e.failed)
-            .count();
+        let loaded = self.loaded_count;
         let mut line = format!("{total} images — previews {loaded}/{total}");
         if !self.scan_done {
             line += " — scanning…";
@@ -1407,9 +1511,10 @@ impl AlbumApp {
         let (sel_len, sel_bytes) = match self.drag_range {
             Some((a, b)) => (
                 b - a + 1,
-                self.entries
-                    .get(a..=b)
-                    .map(|s| s.iter().map(|e| e.bytes).sum())
+                self.byte_prefix
+                    .get(b + 1)
+                    .zip(self.byte_prefix.get(a))
+                    .map(|(&hi, &lo)| hi - lo)
                     .unwrap_or(0),
             ),
             None => (
