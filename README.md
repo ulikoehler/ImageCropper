@@ -186,6 +186,10 @@ imagecropper crop [OPTIONS] <PATHS>...
 *   `--resave`: Automatically convert images to AVIF when navigating away from them, even if no crop was performed. Useful for batch converting a folder.
 *   `--report-sizes`: When enabled, show the original and new file sizes (human-readable: KB/MB) and the percentage of the new file after background save/backup operations complete.
 *   `--dry-run`: Simulate operations without moving or writing files.
+*   `--rpc`: Enable a JSON-RPC 2.0 control channel (NDJSON over TCP on
+    `127.0.0.1`, ephemeral port printed at startup) for scripted driving
+    of the UI — navigate, select, save, delete, quit. See
+    [docs/rpc.md](docs/rpc.md).
 
 ### Controls
 
@@ -202,6 +206,12 @@ imagecropper crop [OPTIONS] <PATHS>...
 *   **Shift + R**: Rotate the current image 90° counter-clockwise.
 
     Note: rotating the image clears any existing selections because selection coordinates are image-space specific.
+
+### Scripted control (`--rpc`)
+
+For automation, `crop --rpc` exposes the essential functions over a
+localhost JSON-RPC channel — see [docs/rpc.md](docs/rpc.md) for the
+protocol, command reference and a Python example.
 
 ## Workflow
 
