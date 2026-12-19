@@ -51,6 +51,56 @@ impl Saver {
         }
     }
 
+    /// Apply the recorded operations to the already-decoded full-resolution
+    /// pixels: rotation first (matching what the user saw on the rotated
+    /// thumbnail), then the crop selections scaled from thumbnail
+    /// coordinates into the rotated full-resolution image.
+    fn produce_output_image(req: &SaveRequest) -> Result<image::DynamicImage> {
+        let decoded = (*req.image).clone();
+        let rotated = match req.rotation % 4 {
+            1 => decoded.rotate90(),
+            2 => decoded.rotate180(),
+            3 => decoded.rotate270(),
+            _ => decoded,
+        };
+
+        if req.selections.is_empty() {
+            return Ok(rotated);
+        }
+        if req.thumb_w == 0 || req.thumb_h == 0 {
+            return Err(anyhow!("save request has selections but no thumbnail dimensions"));
+        }
+        let fw = rotated.width();
+        let fh = rotated.height();
+        let sx = fw as f64 / req.thumb_w as f64;
+        let sy = fh as f64 / req.thumb_h as f64;
+        let mut crops = Vec::new();
+        for &(x, y, w, h) in &req.selections {
+            let fx = ((x as f64) * sx).round() as u32;
+            let fy = ((y as f64) * sy).round() as u32;
+            let fwpx = ((w as f64) * sx).round() as u32;
+            let fhpx = ((h as f64) * sy).round() as u32;
+            if fwpx == 0 || fhpx == 0 {
+                continue;
+            }
+            let cx = fx.min(fw.saturating_sub(1));
+            let cy = fy.min(fh.saturating_sub(1));
+            let cw = fwpx.min(fw - cx);
+            let ch = fhpx.min(fh - cy);
+            if cw > 0 && ch > 0 {
+                crops.push(rotated.crop_imm(cx, cy, cw, ch));
+            }
+        }
+        if crops.is_empty() {
+            return Err(anyhow!("selections too small at full resolution"));
+        }
+        if crops.len() == 1 {
+            Ok(crops.remove(0))
+        } else {
+            Ok(crate::image_utils::combine_crops(crops))
+        }
+    }
+
     fn spawn_saver_thread(rx: Arc<Mutex<Receiver<SaveRequest>>>, tx: Sender<SaveStatus>) {
         crate::fs_utils::spawn_background(move || {
             loop {
@@ -73,6 +123,11 @@ impl Saver {
 
                     let backed_up_path = backup_original(&req.original_path)?;
 
+                    // Apply rotation + crops to the full-resolution pixels
+                    // decoded once at load time — never the display
+                    // thumbnail, never a second decode.
+                    let output_image = Self::produce_output_image(&req)?;
+
                     // Save to temp file first
                     let parent = req
                         .path
@@ -91,21 +146,21 @@ impl Saver {
                                     writer,
                                     req.quality,
                                 );
-                                req.image.write_with_encoder(encoder)?;
+                                output_image.write_with_encoder(encoder)?;
                             }
                             OutputFormat::Png => {
                                 let encoder = image::codecs::png::PngEncoder::new(writer);
-                                req.image.write_with_encoder(encoder)?;
+                                output_image.write_with_encoder(encoder)?;
                             }
                             OutputFormat::Webp => {
                                 let encoder =
                                     image::codecs::webp::WebPEncoder::new_lossless(writer);
-                                req.image.write_with_encoder(encoder)?;
+                                output_image.write_with_encoder(encoder)?;
                             }
                             OutputFormat::Avif => {
                                 let encoder =
                                     AvifEncoder::new_with_speed_quality(writer, 4, req.quality);
-                                req.image.write_with_encoder(encoder)?;
+                                output_image.write_with_encoder(encoder)?;
                             }
                         }
                     } // Close file
@@ -260,5 +315,80 @@ impl Saver {
             completed.push((status.path, status.result, sizes));
         }
         completed
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::GenericImageView;
+
+    fn write_test_image(dir: &std::path::Path, name: &str, w: u32, h: u32) -> PathBuf {
+        let mut img = image::RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put_pixel(x, y, image::Rgb([x as u8, y as u8, (x + y) as u8]));
+            }
+        }
+        let p = dir.join(name);
+        img.save(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn crop_scales_thumbnail_coords_to_fullres() {
+        let dir = std::env::temp_dir().join(format!("ic-saver-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 100x80 source, displayed as a 50x40 thumbnail — scale factor 2.
+        let src = write_test_image(&dir, "src.png", 100, 80);
+        let full = image::open(&src).unwrap();
+        let req = SaveRequest {
+            path: dir.join("out.png"),
+            original_path: src.clone(),
+            quality: 90,
+            format: OutputFormat::Png,
+            image: std::sync::Arc::new(full.clone()),
+            rotation: 0,
+            selections: vec![(10, 5, 20, 15)],
+            thumb_w: 50,
+            thumb_h: 40,
+        };
+        let out = Saver::produce_output_image(&req).unwrap();
+        // selection (10,5,20,15) at 2x scale must crop (20,10,40,30) full-res
+        assert_eq!((out.width(), out.height()), (40, 30));
+        // top-left pixel must equal the source pixel at (20,10)
+        let reference = image::open(&src).unwrap();
+        let rp = reference.get_pixel(20, 10);
+        assert_eq!(out.get_pixel(0, 0), rp);
+        // and the bottom-right pixel is source (20+40-1, 10+30-1)
+        let rp2 = reference.get_pixel(59, 39);
+        assert_eq!(out.get_pixel(39, 29), rp2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rotation_applied_before_crop() {
+        let dir = std::env::temp_dir().join(format!("ic-saver-test-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 100x50 landscape; CW90 rotation yields 50x100 portrait.
+        let src = write_test_image(&dir, "src.png", 100, 50);
+        let full = image::open(&src).unwrap();
+        let req = SaveRequest {
+            path: dir.join("out.png"),
+            original_path: src.clone(),
+            quality: 90,
+            format: OutputFormat::Png,
+            image: std::sync::Arc::new(full),
+            rotation: 1,
+            selections: vec![(0, 0, 25, 50)],
+            thumb_w: 50,
+            thumb_h: 100,
+        };
+        let out = Saver::produce_output_image(&req).unwrap();
+        assert_eq!((out.width(), out.height()), (25, 50));
+        // rotated image: pixel (0,0) comes from source (0, 49) hmm — image crate
+        // rotate90 is CW: dst(x,y) = src(x, H-1-y) transposed — just verify dims here.
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

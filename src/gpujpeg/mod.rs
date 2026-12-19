@@ -181,6 +181,30 @@ pub fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba, sj.width, sj.height))
 }
 
+/// GPU-downscale an already CPU-decoded RGBA8 image (webp, png, …) through
+/// the same Lanczos resampling pipeline used for JPEGs. The byte layout of
+/// RGBA8 in memory is exactly the little-endian 0xAABBGGRR word format the
+/// resampler expects, so the upload is a verbatim copy. Returns packed RGBA
+/// bytes and the fitted output dimensions, or None without a usable GPU —
+/// callers fall back to CPU resizing.
+pub fn resize_rgba_external(
+    rgba: &[u8],
+    in_w: u32,
+    in_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let _active = GpuActive::enter()?;
+    if in_w == 0 || in_h == 0 || rgba.len() < (in_w as usize) * (in_h as usize) * 4 {
+        return None;
+    }
+    let (ow, oh) = fit_dims(in_w, in_h, max_w, max_h);
+    let ctx = gpu::ctx()?;
+    let px = gpu::upload_pixels(rgba)?;
+    ctx.resize_pack(&px, in_w, in_h, ow, oh, 4, FILTER_LANCZOS)
+        .map(|out| (out, ow, oh))
+}
+
 /// GPU-resident decoded JPEG. Dropping frees the device buffer — unless
 /// [`stop`] ran: a buffer release is a driver call, and during process
 /// teardown the driver may already be destructing itself, so the buffer
@@ -208,6 +232,17 @@ pub fn open(bytes: &[u8]) -> Option<GpuJpeg> {
 }
 
 impl GpuJpeg {
+    /// Read back the full-resolution RGBA pixels of this open decode
+    /// session — paired with a resized readback when both the full image
+    /// and a screen-sized display copy are kept in memory.
+    pub fn read_full_rgba(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let _active = GpuActive::enter()?;
+        let size = u64::from(self.width) * u64::from(self.height) * 4;
+        let ctx = gpu::ctx()?;
+        let rgba = ctx.read_buf(self.px.as_ref()?, size);
+        Some((rgba, self.width, self.height))
+    }
+
     fn resize_packed(&self, max_w: u32, max_h: u32, n_comp: u32) -> Option<(Vec<u8>, u32, u32)> {
         let _active = GpuActive::enter()?;
         let (ow, oh) = fit_dims(self.width, self.height, max_w, max_h);
@@ -400,4 +435,52 @@ pub fn encode_rgba(rgba: &[u8], w: u32, h: u32, quality: i32) -> Option<Vec<u8>>
         return None;
     }
     Some(jenc::assemble_jpeg(&raw, w, h, p.mx, p.my, false, &p.tab))
+}
+
+
+#[cfg(test)]
+mod external_resize_tests {
+    /// Downscaling CPU-decoded RGBA through the GPU pipeline must preserve
+    /// geometry and channel order: a horizontal red gradient stays a
+    /// horizontal red gradient, monotonic left-to-right.
+    #[test]
+    fn external_rgba_resize_preserves_layout() {
+        let (w, h) = (64u32, 32u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                rgba[o] = (x * 4) as u8; // red = x gradient
+                rgba[o + 1] = 7; // constant green marker
+                rgba[o + 2] = 0;
+                rgba[o + 3] = 255;
+            }
+        }
+        let Some((out, ow, oh)) = super::resize_rgba_external(&rgba, w, h, 16, 16) else {
+            eprintln!("no GPU — skipping");
+            return;
+        };
+        assert_eq!((ow, oh), (16, 8));
+        assert_eq!(out.len(), (ow * oh * 4) as usize);
+        let px = |x: u32, y: u32| {
+            let o = ((y * ow + x) * 4) as usize;
+            (out[o], out[o + 1], out[o + 2], out[o + 3])
+        };
+        // channel order intact: green marker survives everywhere
+        assert_eq!(px(0, 0).1, 7);
+        assert_eq!(px(15, 7).1, 7);
+        assert_eq!(px(8, 4).3, 255);
+        // monotonic red ramp left-to-right on every row
+        for y in 0..oh {
+            let mut prev = 0u8;
+            for x in 0..ow {
+                let r = px(x, y).0;
+                assert!(r >= prev, "row {y}: red not monotonic at x={x}: {r} < {prev}");
+                prev = r;
+            }
+        }
+        // and the ramp actually spans the range (not collapsed/black)
+        assert!(px(15, 4).0 > 200, "right edge too dark: {}", px(15, 4).0);
+        assert!(px(0, 4).0 < 30, "left edge too bright: {}", px(0, 4).0);
+    }
 }

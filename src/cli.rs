@@ -94,6 +94,13 @@ pub struct ScanArgs {
     #[arg(short = 'j', long = "parallel", default_value_t = 16)]
     pub parallel: usize,
 
+    /// How many images ahead of the current one must keep their
+    /// screen-sized GPU-downscaled copy cached in RAM — the fast-load
+    /// window. Survives re-sorting of the file list since the cache is
+    /// keyed by path and the window is re-evaluated every frame.
+    #[arg(long, default_value_t = 32)]
+    pub preload: usize,
+
     /// Stop scanning after this many images were found (0 = no limit).
     /// The walk itself stops — the rest of the tree is never traversed.
     #[arg(short = 'n', long = "max-files", value_name = "N")]

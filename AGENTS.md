@@ -33,6 +33,19 @@ systemd-run --user --scope --quiet -p MemoryMax=6G --unit ic-build --collect \
   Unsupported files (non-8-bit, arithmetic, >3 comps) and missing GPU
   fall back to zune automatically. `IC_NO_GPUJPEG=1` disables at
   runtime. Decodes serialize on one device via a process-wide mutex.
+- Crop-mode image pipeline: decode happens exactly once per image in the
+  loader workers, which keep BOTH the full-resolution pixels (shared as
+  `Arc<DynamicImage>`) and a screen-sized display copy in RAM. Display uses
+  the small copy; crop/rotate/encode always operate on the full pixels —
+  there is no re-decode at save time. Downscaling to screen size runs on
+  the GPU wherever possible: JPEGs decode+resize in one gpujpeg session,
+  other formats go through `gpujpeg::resize_rgba_external` (Lanczos, same
+  pipeline). Selections are stored in thumbnail coordinates and scaled by
+  full/thumb inside the saver; rotation is tracked as quarter-turns per
+  image (carried through the history) and applied at save time. `--preload
+  N` (default 32) is the fast-load window; it is re-evaluated every frame
+  against the current file order, so re-sorting the tail just re-points
+  the requests.
 - Playwright E2E: `cd e2e && npx playwright test` (chromium already installed
   under `~/.cache/ms-playwright`; the config launches `imagecropper album
   --serve=127.0.0.1:8790 -G -m e2e/.move-target e2e/.fixtures` itself and

@@ -10,7 +10,6 @@ use imagecropper::cli::{
     spawn_scan_stream, AlbumArgs, Cli, Commands, CropArgs, HeadlessArgs, ScanStream,
 };
 use imagecropper::fs_utils::ScanEvent;
-use imagecropper::image_utils::decode_image_bytes;
 use imagecropper::server::{run_server, ServeMode, ServerState};
 
 fn main() -> Result<()> {
@@ -115,6 +114,7 @@ fn run_crop(args: CropArgs) -> Result<()> {
         benchmark: args.benchmark,
         force_delete: args.scan.force_delete,
         embedded: false,
+        preload: args.scan.preload,
     };
     let mut scan_slot = Some(scan);
 
@@ -172,6 +172,7 @@ fn run_album(args: AlbumArgs) -> Result<()> {
             benchmark: false,
             force_delete: args.scan.force_delete,
             embedded: true,
+            preload: args.scan.preload,
         },
     };
 
@@ -355,16 +356,20 @@ fn headless_crop(args: &CropArgs, stream: ScanStream) -> Result<()> {
                 let Ok(bytes) = std::fs::read(&f) else {
                     continue;
                 };
-                let Ok(img) = decode_image_bytes(&f, &bytes) else {
+                let Ok(img) = imagecropper::image_utils::decode_image_bytes(&f, &bytes) else {
                     continue;
                 };
                 let out = f.with_extension(args.format.extension());
                 saver.queue_save(imagecropper::image_utils::SaveRequest {
-                    image: img,
                     path: out,
                     original_path: f.clone(),
                     quality: args.quality,
                     format: args.format,
+                    image: std::sync::Arc::new(img),
+                    rotation: 0,
+                    selections: Vec::new(),
+                    thumb_w: 0,
+                    thumb_h: 0,
                 })?;
                 queued += 1;
             }

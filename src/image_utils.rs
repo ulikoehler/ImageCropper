@@ -37,6 +37,16 @@ pub struct PreloadedImage {
     /// Byte size of the source file, captured by the loader worker while
     /// reading it — keeps the UI thread from re-statting the file per frame.
     pub file_size: u64,
+    /// Full-resolution dimensions of the decoded source. `image` is the
+    /// screen-sized display copy; crop coordinates are scaled by
+    /// orig/image at save time so every operation lands on full resolution.
+    pub orig_width: u32,
+    pub orig_height: u32,
+    /// The full-resolution decode, decoded exactly once and shared by
+    /// reference — display, history and save all use the same allocation.
+    /// Every operation (crop, rotate, encode) runs on these pixels; the
+    /// screen-sized `image` is purely a display accelerator.
+    pub full: std::sync::Arc<DynamicImage>,
     pub color_image: Option<egui::ColorImage>,
     pub texture: Option<wgpu::Texture>,
     pub load_duration: std::time::Duration,
@@ -46,12 +56,25 @@ pub struct PreloadedImage {
     pub texture_gen_duration: std::time::Duration,
 }
 
+/// A save job: take the already-decoded full-resolution pixels, apply the
+/// accumulated rotation, then crop the selections and encode. Selections
+/// are in the coordinate space of the displayed screen-sized thumbnail the
+/// user drew them on — `thumb_w`/`thumb_h` capture that thumbnail's size
+/// (after rotation) so the saver can scale coordinates up to full-res.
 pub struct SaveRequest {
-    pub image: DynamicImage,
     pub path: PathBuf,
     pub original_path: PathBuf,
     pub quality: u8,
     pub format: OutputFormat,
+    /// The full-resolution source pixels — decoded once at load time and
+    /// passed through, never re-decoded at save time.
+    pub image: std::sync::Arc<DynamicImage>,
+    /// Quarter-turns clockwise applied to the displayed image since load.
+    pub rotation: u8,
+    /// Crop rectangles (x, y, w, h) in rotated-thumbnail pixels; empty = whole image.
+    pub selections: Vec<(u32, u32, u32, u32)>,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
 }
 
 pub struct SaveStatus {

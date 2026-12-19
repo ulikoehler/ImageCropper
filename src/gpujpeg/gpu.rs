@@ -80,6 +80,21 @@ fn u32_bytes(vals: &[u32]) -> Vec<u8> {
     v
 }
 
+/// Upload verbatim RGBA8 bytes as the packed-word pixel buffer the
+/// resample pipelines expect (RGBA byte order IS the little-endian
+/// 0xAABBGGRR word layout).
+pub fn upload_pixels(rgba: &[u8]) -> Option<wgpu::Buffer> {
+    let ctx = ctx()?;
+    let size = ((rgba.len() + 3) & !3) as u64;
+    let b = buf(
+        &ctx.device,
+        size,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+    );
+    ctx.queue.write_buffer(&b, 0, rgba);
+    Some(b)
+}
+
 fn buf(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: None,

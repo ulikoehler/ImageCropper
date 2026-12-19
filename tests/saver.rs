@@ -23,11 +23,15 @@ fn run_save_test(format: OutputFormat, extension: &str, quality: u8) {
         let target_path = cwd.join(format!("output.{extension}"));
 
         let request = SaveRequest {
-            image: image.clone(),
+            image: std::sync::Arc::new(image.clone()),
             path: target_path.clone(),
             original_path: original_path.clone(),
             quality,
             format,
+            rotation: 0,
+            selections: Vec::new(),
+            thumb_w: 0,
+            thumb_h: 0,
         };
 
         saver.queue_save(request).unwrap();

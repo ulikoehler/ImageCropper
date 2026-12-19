@@ -31,6 +31,7 @@ fn scan_args(root: &std::path::Path) -> ScanArgs {
         whitelist: vec![],
         blacklist: vec![],
         parallel: 4,
+            preload: 32,
         dry_run: false,
         force_delete: false,
         verbose: false,

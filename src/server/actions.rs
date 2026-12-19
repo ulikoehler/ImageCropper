@@ -10,14 +10,12 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::app::saver::Saver;
 use crate::fs_utils::previews::{preview_sig_u64, remove_previews_for, remove_previews_for_many};
 use crate::fs_utils::{move_with_unique_name, prepare_dir, TRASH_DIR};
-use crate::image_utils::{build_output_image, decode_image_bytes, OutputFormat, SaveRequest};
-use crate::selection::Selection;
+use crate::image_utils::{OutputFormat, SaveRequest};
 use crate::server::io_gate::IoGate;
 
 /// Rotation applied to a crop save.
@@ -181,33 +179,45 @@ pub fn execute(
             ..
         } => {
             verify_sig(path, *sig)?;
-            let bytes = std::fs::read(path)?;
-            let image = decode_image_bytes(path, &bytes)?;
-            let (w, h) = (image.width() as f32, image.height() as f32);
-            let selections: Vec<Selection> = sel
-                .iter()
-                .map(|[x, y, sw, sh]| Selection {
-                    rect: egui::Rect::from_min_size(
-                        egui::pos2(*x as f32, *y as f32),
-                        egui::vec2(*sw as f32, *sh as f32),
-                    ),
-                })
-                .collect();
-            let mut out = build_output_image(&image, &selections)
-                .ok_or_else(|| anyhow!("empty crop result"))?;
-            out = match rotate {
-                RotateOp::None => out,
-                RotateOp::Cw90 => out.rotate90(),
-                RotateOp::Ccw90 => out.rotate270(),
-                RotateOp::Rot180 => out.rotate180(),
+            // The saver re-decodes at full resolution and applies rotation
+            // before cropping, but this API takes crop coordinates in the
+            // original unrotated image (crop-then-rotate). Transform them
+            // into post-rotation space with exact integer math and pass the
+            // post-rotation dimensions as the "thumbnail" size, making the
+            // saver's scale factor exactly 1.
+            let (w, h) = image::image_dimensions(path)?;
+            let (w, h) = (w, h);
+            let quarters = match rotate {
+                RotateOp::None => 0u8,
+                RotateOp::Cw90 => 1,
+                RotateOp::Rot180 => 2,
+                RotateOp::Ccw90 => 3,
             };
-            let _ = (w, h);
+            let mut selections: Vec<(u32, u32, u32, u32)> = Vec::new();
+            for [x, y, sw, sh] in sel {
+                let (x, y, sw, sh) = (*x, *y, *sw, *sh);
+                let t = match quarters {
+                    1 => (h.saturating_sub(y + sh), x, sh, sw), // CW90: (x,y)->(H-y-h, x)
+                    2 => (w.saturating_sub(x + sw), h.saturating_sub(y + sh), sw, sh),
+                    3 => (y, w.saturating_sub(x + sw), sh, sw), // CCW90: (x,y)->(y, W-x-w)
+                    _ => (x, y, sw, sh),
+                };
+                selections.push(t);
+            }
+            let (tw, th) = if quarters % 2 == 1 { (h, w) } else { (w, h) };
+            let bytes = std::fs::read(path)?;
+            let image = crate::image_utils::decode_image_bytes(path, &bytes)
+                .map_err(|e| anyhow!("decode failed: {e}"))?;
             saver.queue_save(SaveRequest {
-                image: out,
                 path: path.to_path_buf(),
                 original_path: path.to_path_buf(),
                 quality: *quality,
                 format: *format,
+                image: std::sync::Arc::new(image),
+                rotation: quarters,
+                selections,
+                thumb_w: tw,
+                thumb_h: th,
             })?;
             // New sig is produced asynchronously by the Saver; caller polls
             // completion and emits it.
@@ -220,17 +230,21 @@ pub fn execute(
             ..
         } => {
             verify_sig(path, *sig)?;
-            let bytes = std::fs::read(path)?;
-            let image = decode_image_bytes(path, &bytes)?;
             let new_path = path.with_extension(format.extension());
+            let bytes = std::fs::read(path)?;
+            let image = crate::image_utils::decode_image_bytes(path, &bytes)
+                .map_err(|e| anyhow!("decode failed: {e}"))?;
             saver.queue_save(SaveRequest {
-                image,
                 path: new_path.clone(),
                 original_path: path.to_path_buf(),
                 quality: *quality,
                 format: *format,
+                image: std::sync::Arc::new(image),
+                rotation: 0,
+                selections: Vec::new(),
+                thumb_w: 0,
+                thumb_h: 0,
             })?;
-            let _ = new_path;
             Ok((None, None))
         }
     }

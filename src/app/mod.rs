@@ -19,7 +19,7 @@ use crate::{
         ConversionStats, TRASH_DIR,
     },
     image_utils::{
-        build_output_image, combine_crops, to_color_image, OutputFormat, PreloadedImage,
+        combine_crops, to_color_image, OutputFormat, PreloadedImage,
         SaveRequest,
     },
     ui::{ImageMetrics, KeyboardState},
@@ -54,6 +54,9 @@ pub struct AppOptions {
     /// When true, shutdown requests set `exit_to_album` instead of closing
     /// the window — used when the crop UI is embedded inside the album view.
     pub embedded: bool,
+    /// Fast-load window size: how many upcoming images keep a cached
+    /// screen-sized copy.
+    pub preload: usize,
 }
 
 pub struct ImageCropperApp {
@@ -63,6 +66,9 @@ pub struct ImageCropperApp {
     pub quality: u8,
     pub resave: bool,
     pub format: OutputFormat,
+    /// Fast-load window: how many upcoming images must keep a cached
+    /// screen-sized copy (see `--preload`).
+    pub preload: usize,
     pub image: Option<DynamicImage>,
     pub texture: Option<(egui::TextureId, wgpu::Texture)>,
     pub preview_texture: Option<egui::TextureHandle>,
@@ -109,6 +115,19 @@ pub struct ImageCropperApp {
     /// Size of the current file as captured by the loader worker — the HUD
     /// must never stat the file itself (per-frame IO on slow mounts).
     current_file_size: Option<u64>,
+    /// Quarter-turns clockwise applied since the current image was loaded.
+    /// The display thumbnail is rotated physically; the saver re-applies
+    /// the same rotation to the full-resolution decode at save time.
+    rotation: u8,
+    /// Full-resolution source dimensions of the current image — carried
+    /// through the history so crop scaling stays correct after navigation.
+    cur_orig_dims: (u32, u32),
+    /// The full-resolution decode of the current image, shared with the
+    /// cache/history — handed to the saver so crop+rotate+encode always
+    /// operate on full-size pixels without a second decode.
+    current_full: Option<std::sync::Arc<DynamicImage>>,
+    /// Whether the loader target dims were set from the monitor size yet.
+    dims_reported: bool,
     /// Background trash/unlink queue for `delete_current` — lazy so a
     /// session without deletes spawns no workers. Shutdown drains it.
     deleter: Option<crate::album::deleter::Deleter>,
@@ -160,6 +179,7 @@ impl ImageCropperApp {
             dry_run: options.dry_run,
             quality: options.quality,
             resave: options.resave,
+            preload: options.preload,
             verbose: options.verbose,
             benchmark: options.benchmark,
             format: options.format,
@@ -193,6 +213,10 @@ impl ImageCropperApp {
             files_seen,
             image_load_failed: false,
             current_file_size: None,
+            rotation: 0,
+            cur_orig_dims: (0, 0),
+            current_full: None,
+            dims_reported: false,
             deleter: None,
             exif_sort_job: None,
         };
@@ -424,6 +448,9 @@ impl ImageCropperApp {
                 preloaded.image.height() as f32,
             );
             self.current_file_size = Some(preloaded.file_size);
+            self.rotation = 0;
+            self.cur_orig_dims = (preloaded.orig_width, preloaded.orig_height);
+            self.current_full = Some(preloaded.full.clone());
             self.canvas.clear();
 
             let texture_start = std::time::Instant::now();
@@ -470,6 +497,7 @@ impl ImageCropperApp {
             self.image = None;
             self.texture = None;
             self.current_file_size = None;
+            self.current_full = None;
             if self.loader.is_failed(&path) {
                 self.image_load_failed = true;
                 self.status = format!(
@@ -559,14 +587,18 @@ impl ImageCropperApp {
                     .extension()
                     .is_some_and(|e| e.to_ascii_lowercase() != self.format.extension())
                 {
-                    if let Some(image) = self.image.clone() {
+                    if let Some(full) = self.current_full.clone() {
                         let output_path = path.with_extension(self.format.extension());
                         let request = SaveRequest {
-                            image,
                             path: output_path.clone(),
                             original_path: path.clone(),
                             quality: self.quality,
                             format: self.format,
+                            image: full,
+                            rotation: self.rotation,
+                            selections: Vec::new(),
+                            thumb_w: self.image_size.x as u32,
+                            thumb_h: self.image_size.y as u32,
                         };
 
                         match self.saver.queue_save(request) {
@@ -595,27 +627,34 @@ impl ImageCropperApp {
         }
 
         // Cache current image before moving
-        if let (Some(path), Some(image), Some((_id, texture))) = (
+        if let (Some(path), Some(image), Some((_id, texture)), Some(full)) = (
             self.current_path().map(Path::to_path_buf),
             self.image.clone(),
             self.texture.as_ref(),
+            self.current_full.clone(),
         ) {
             // We need the ColorImage for the cache, but we only have the texture.
             // Re-generating ColorImage from DynamicImage is fast enough.
             // let color_image = to_color_image(&image);
             let texture = texture.clone();
-            self.loader.push_history(PreloadedImage {
-                path,
-                image,
-                file_size: self.current_file_size.unwrap_or(0),
-                color_image: None,
-                texture: Some(texture),
-                load_duration: std::time::Duration::default(),
-                read_duration: std::time::Duration::default(),
-                decode_duration: std::time::Duration::default(),
-                resize_duration: std::time::Duration::default(),
-                texture_gen_duration: std::time::Duration::default(),
-            });
+            self.loader.push_history(
+                PreloadedImage {
+                    path,
+                    image,
+                    file_size: self.current_file_size.unwrap_or(0),
+                    orig_width: self.cur_orig_dims.0,
+                    orig_height: self.cur_orig_dims.1,
+                    full,
+                    color_image: None,
+                    texture: Some(texture),
+                    load_duration: std::time::Duration::default(),
+                    read_duration: std::time::Duration::default(),
+                    decode_duration: std::time::Duration::default(),
+                    resize_duration: std::time::Duration::default(),
+                    texture_gen_duration: std::time::Duration::default(),
+                },
+                self.rotation,
+            );
         }
 
         if self.current_index + 1 >= self.files.len() {
@@ -643,7 +682,7 @@ impl ImageCropperApp {
         }
 
         // Try to pop from history first
-        if let Some(entry) = self.loader.pop_history() {
+        if let Some((entry, hist_rotation)) = self.loader.pop_history() {
             // Check if this entry matches the previous index
             let prev_index = if self.current_index == 0 {
                 self.files.len() - 1
@@ -658,6 +697,9 @@ impl ImageCropperApp {
                 self.current_index = prev_index;
                 self.image_load_failed = false;
                 self.current_file_size = Some(entry.file_size);
+                self.rotation = hist_rotation;
+                self.cur_orig_dims = (entry.orig_width, entry.orig_height);
+                self.current_full = Some(entry.full.clone());
                 self.image_size =
                     egui::Vec2::new(entry.image.width() as f32, entry.image.height() as f32);
                 self.canvas.clear();
@@ -763,7 +805,7 @@ impl ImageCropperApp {
     }
 
     fn crop_selections(&mut self, ctx: &egui::Context, render_state: Option<&RenderState>) -> bool {
-        let Some(image) = self.image.clone() else {
+        let Some(full) = self.current_full.clone() else {
             self.status = "Image not loaded".into();
             return false;
         };
@@ -772,20 +814,35 @@ impl ImageCropperApp {
             return false;
         };
 
-        let Some(final_image) = build_output_image(&image, &self.canvas.selections) else {
+        // Selections live in displayed-thumbnail pixels; the saver scales
+        // them up to the re-decoded full-resolution image. Anything that
+        // crops to nothing even on the thumbnail is rejected here already.
+        let selections: Vec<(u32, u32, u32, u32)> = self
+            .canvas
+            .selections
+            .iter()
+            .filter_map(|s| s.to_u32_bounds())
+            .filter(|&(_, _, w, h)| w > 0 && h > 0)
+            .collect();
+        if !self.canvas.selections.is_empty() && selections.is_empty() {
             self.status = "Selections too small".into();
             return false;
-        };
+        }
 
         let output_path = path.with_extension(self.format.extension());
 
-        // Send to background saver
+        // Send to background saver — it re-decodes the original file at
+        // full resolution and applies rotation + crops there.
         let request = SaveRequest {
-            image: final_image,
             path: output_path.clone(),
             original_path: path.clone(),
             quality: self.quality,
             format: self.format,
+            image: full,
+            rotation: self.rotation,
+            selections,
+            thumb_w: self.image_size.x as u32,
+            thumb_h: self.image_size.y as u32,
         };
 
         if let Err(err) = self.saver.queue_save(request) {
@@ -822,6 +879,10 @@ impl ImageCropperApp {
             } else {
                 image.rotate270()
             };
+            // Display rotates instantly on the small thumbnail; the same
+            // rotation is re-applied to the full-resolution decode at save
+            // time. Tracked per image and carried through the history.
+            self.rotation = (self.rotation + if cw { 1 } else { 3 }) % 4;
 
             self.image_size = egui::Vec2::new(new_image.width() as f32, new_image.height() as f32);
 
@@ -939,6 +1000,16 @@ impl App for ImageCropperApp {
 
         self.loader.update();
 
+        // Point the decode workers at the real screen size once — the
+        // monitor resolution is only known after the first frame.
+        if !self.dims_reported {
+            if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
+                self.loader
+                    .set_target_dims(ms.x.max(1.0) as u32, ms.y.max(1.0) as u32);
+                self.dims_reported = true;
+            }
+        }
+
         // Stream in directory-scan results; the first arrival kicks off
         // the initial image load (creation may have found an empty list).
         let had_files = !self.files.is_empty();
@@ -952,12 +1023,15 @@ impl App for ImageCropperApp {
             let _ = self.load_current_image(ctx, render_state);
         }
 
-        // Preload next 32 images — skip outputs whose save is still in
-        // flight: the path is already in `files` but doesn't exist on
-        // disk until the saver renames it into place.
+        // Preload the fast-load window — skip outputs whose save is still
+        // in flight: the path is already in `files` but doesn't exist on
+        // disk until the saver renames it into place. The window is
+        // re-evaluated every frame against the *current* file order, so a
+        // re-sort splice simply re-points the requests at the new tail;
+        // cached copies are keyed by path and survive any reordering.
         if self.image.is_some() {
             let start = self.current_index + 1;
-            let end = (start + 32).min(self.files.len());
+            let end = (start + self.preload).min(self.files.len());
             for i in start..end {
                 if let Some(path) = self.files.get(i) {
                     if !self.saver.is_pending(path) {
@@ -965,6 +1039,10 @@ impl App for ImageCropperApp {
                     }
                 }
             }
+            // Evict cached copies that fell out of the window — skipped
+            // entries (deleted files, re-sorted tails) would otherwise pile
+            // up for the whole session.
+            self.loader.evict_outside(&self.files[start..end]);
         }
 
         // Background EXIF tail sort — splice when it lands. Paths that
