@@ -82,6 +82,11 @@ pub struct ImageCropperApp {
     pub image: Option<DynamicImage>,
     pub texture: Option<(egui::TextureId, wgpu::Texture)>,
     pub preview_texture: Option<egui::TextureHandle>,
+    /// Frame timing instrumentation: wall-clock of the previous `ui`
+    /// call — gaps beyond the repaint cadence mean the UI thread (or
+    /// the GPU underneath it) stalled.
+    last_frame: Option<std::time::Instant>,
+    last_auto_advance: std::time::Instant,
     /// Whether `preview_texture` was rendered from the full-resolution
     /// decode (vs. the display thumbnail). Used to trigger the
     /// thumb → full upgrade once the on-demand decode lands.
@@ -203,6 +208,8 @@ impl ImageCropperApp {
             texture: None,
             preview_texture: None,
             preview_from_full: false,
+            last_frame: None,
+            last_auto_advance: std::time::Instant::now(),
             image_size: egui::Vec2::new(1.0, 1.0),
             canvas,
             loader,
@@ -468,9 +475,6 @@ impl ImageCropperApp {
             self.rotation = 0;
             self.cur_orig_dims = (preloaded.orig_width, preloaded.orig_height);
             self.current_full = preloaded.full.clone();
-            if self.current_full.is_none() {
-                self.loader.ensure_full(&path);
-            }
             self.canvas.clear();
 
             let texture_start = std::time::Instant::now();
@@ -1058,17 +1062,45 @@ impl App for ImageCropperApp {
         let render_state = frame.wgpu_render_state();
         let close_requested = ctx.input(|i| i.viewport().close_requested());
 
+        // Frame-gap instrumentation: the 200ms repaint timer keeps the
+        // UI ticking, so gaps far beyond that are real stalls.
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_frame {
+            let gap = now - last;
+            if gap > std::time::Duration::from_millis(500) && self.verbose {
+                println!(
+                    "[frame] stall {:?} (idx={}, full={})",
+                    gap,
+                    self.current_index,
+                    self.current_full.is_some()
+                );
+            }
+        }
+        self.last_frame = Some(now);
+
         self.loader.update();
 
-        // Full-resolution pickup for the current image: thumbnail-only
-        // cache entries display instantly, but crop/preview/save need
-        // the real pixels — fetch them on demand in the background.
-        if let Some(path) = self.current_path().map(Path::to_path_buf) {
-            if self.current_full.is_none() {
+        // Benchmark auto-advance: simulate a user flipping forward
+        // every few seconds so navigation costs are measurable
+        // unattended.
+        if self.benchmark
+            && self.image.is_some()
+            && now.duration_since(self.last_auto_advance) > std::time::Duration::from_millis(2500)
+        {
+            self.last_auto_advance = now;
+            self.advance(ctx, render_state);
+        }
+
+        // Full-resolution pickup for the current image. Pixels are
+        // fetched ONLY on demand (preview open — the saver decodes the
+        // file itself when nothing is cached): a thumbnail-only cache
+        // entry displays instantly, and not pre-fetching halves the
+        // per-image GPU decode load, which is what keeps the desktop
+        // compositor responsive while decodes stream in the background.
+        if self.current_full.is_none() {
+            if let Some(path) = self.current_path().map(Path::to_path_buf) {
                 if let Some(full) = self.loader.full_for(&path) {
                     self.current_full = Some(full);
-                } else {
-                    self.loader.ensure_full(&path);
                 }
             }
         }
@@ -1499,6 +1531,13 @@ impl App for ImageCropperApp {
             };
 
             if keys.preview && !self.canvas.selections.is_empty() {
+                // Preview is open: this is the moment full-res pixels
+                // are actually wanted — kick the on-demand decode.
+                if self.current_full.is_none() {
+                    if let Some(path) = self.current_path().map(Path::to_path_buf) {
+                        self.loader.ensure_full(&path);
+                    }
+                }
                 // Upgrade a thumbnail-based preview once the full-res
                 // decode lands — but only while the preview is still
                 // open, per the fast-first-then-refine contract.
