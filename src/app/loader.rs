@@ -104,6 +104,7 @@ impl Loader {
                                 .map(Ok)
                                 .unwrap_or_else(|| decode_image_bytes(&path, &bytes));
                             let decode_duration = decode_start.elapsed();
+                            let file_size = bytes.len() as u64;
                             drop(bytes); // Free memory early
 
                             match img_result {
@@ -168,6 +169,7 @@ impl Loader {
                                             Some(PreloadedImage {
                                                 path,
                                                 image,
+                                                file_size,
                                                 color_image: None,
                                                 texture,
                                                 load_duration,

@@ -106,6 +106,9 @@ pub struct ImageCropperApp {
     /// Set once the current image's load has failed — drives the error
     /// status/text so a bad file doesn't look like it's still loading.
     image_load_failed: bool,
+    /// Size of the current file as captured by the loader worker — the HUD
+    /// must never stat the file itself (per-frame IO on slow mounts).
+    current_file_size: Option<u64>,
     /// Background trash/unlink queue for `delete_current` — lazy so a
     /// session without deletes spawns no workers. Shutdown drains it.
     deleter: Option<crate::album::deleter::Deleter>,
@@ -189,6 +192,7 @@ impl ImageCropperApp {
             scan_inverse,
             files_seen,
             image_load_failed: false,
+            current_file_size: None,
             deleter: None,
             exif_sort_job: None,
         };
@@ -419,6 +423,7 @@ impl ImageCropperApp {
                 preloaded.image.width() as f32,
                 preloaded.image.height() as f32,
             );
+            self.current_file_size = Some(preloaded.file_size);
             self.canvas.clear();
 
             let texture_start = std::time::Instant::now();
@@ -464,6 +469,7 @@ impl ImageCropperApp {
             // Not in cache, start loading if not already
             self.image = None;
             self.texture = None;
+            self.current_file_size = None;
             if self.loader.is_failed(&path) {
                 self.image_load_failed = true;
                 self.status = format!(
@@ -601,6 +607,7 @@ impl ImageCropperApp {
             self.loader.push_history(PreloadedImage {
                 path,
                 image,
+                file_size: self.current_file_size.unwrap_or(0),
                 color_image: None,
                 texture: Some(texture),
                 load_duration: std::time::Duration::default(),
@@ -650,6 +657,7 @@ impl ImageCropperApp {
                 }
                 self.current_index = prev_index;
                 self.image_load_failed = false;
+                self.current_file_size = Some(entry.file_size);
                 self.image_size =
                     egui::Vec2::new(entry.image.width() as f32, entry.image.height() as f32);
                 self.canvas.clear();
@@ -1394,9 +1402,10 @@ impl App for ImageCropperApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.display().to_string());
-                    let size = std::fs::metadata(path)
-                        .map(|m| format_size(m.len()))
-                        .unwrap_or_else(|_| "?".to_string());
+                    let size = self
+                        .current_file_size
+                        .map(format_size)
+                        .unwrap_or_else(|| "?".to_string());
                     format!(
                         "{} ({}) — Image {} of {}",
                         name,

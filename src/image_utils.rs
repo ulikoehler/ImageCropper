@@ -34,6 +34,9 @@ impl OutputFormat {
 pub struct PreloadedImage {
     pub path: PathBuf,
     pub image: DynamicImage,
+    /// Byte size of the source file, captured by the loader worker while
+    /// reading it — keeps the UI thread from re-statting the file per frame.
+    pub file_size: u64,
     pub color_image: Option<egui::ColorImage>,
     pub texture: Option<wgpu::Texture>,
     pub load_duration: std::time::Duration,
