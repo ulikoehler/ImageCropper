@@ -1029,7 +1029,11 @@ impl App for ImageCropperApp {
         // re-evaluated every frame against the *current* file order, so a
         // re-sort splice simply re-points the requests at the new tail;
         // cached copies are keyed by path and survive any reordering.
-        if self.image.is_some() {
+        // Not gated on `self.image.is_some()`: during a cache-miss wait
+        // the current image IS `None` — and that is exactly when the
+        // priority reorder matters most, because the file the user is
+        // staring at must jump the decode queue.
+        if !self.files.is_empty() {
             let start = self.current_index + 1;
             let end = (start + self.preload).min(self.files.len());
             for i in start..end {
@@ -1039,10 +1043,26 @@ impl App for ImageCropperApp {
                     }
                 }
             }
+            // Re-order the decode queue to the current window — the
+            // current image first (a cache miss there is what the user
+            // is staring at), then the window in list order. A scan-time
+            // re-sort reaches the workers within one frame this way;
+            // with a plain FIFO the stale scan-order entries would
+            // head-of-line block the reordered files for good.
+            let mut priority: Vec<PathBuf> = Vec::with_capacity(end - start + 1);
+            if let Some(cur) = self.current_path() {
+                priority.push(cur.to_path_buf());
+            }
+            priority.extend(self.files[start..end].iter().cloned());
+            self.loader.prioritize(&priority);
             // Evict cached copies that fell out of the window — skipped
             // entries (deleted files, re-sorted tails) would otherwise pile
-            // up for the whole session.
-            self.loader.evict_outside(&self.files[start..end]);
+            // up for the whole session. Grace margin of one extra window:
+            // while the scan is still reshuffling the tail, entries
+            // hovering near the window edge would otherwise be evicted
+            // and re-decoded over and over.
+            let grace_end = (start + self.preload * 2).min(self.files.len());
+            self.loader.evict_outside(&self.files[start..grace_end]);
         }
 
         // Background EXIF tail sort — splice when it lands. Paths that

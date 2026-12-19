@@ -2,8 +2,9 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        mpsc::{self, Receiver, Sender},
-        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+        Arc, Condvar, Mutex,
     },
     time::Instant,
 };
@@ -58,9 +59,21 @@ fn produce_screen_image(
     Ok((thumb, full, ow, oh))
 }
 
+/// Work queue shared with the decode workers. Unlike a plain FIFO
+/// channel this can be re-ordered by the UI thread: when a scan-time
+/// re-sort shuffles the fast-load window, `prioritize` rebuilds the
+/// queue in the new window order so decode effort always goes to the
+/// images the user will actually reach first — instead of plowing
+/// through stale scan-order entries while the needed files wait.
+struct SharedQueue {
+    queue: Mutex<VecDeque<PathBuf>>,
+    condvar: Condvar,
+    shutdown: AtomicBool,
+}
+
 pub struct Loader {
     preload_rx: Receiver<(PathBuf, Option<PreloadedImage>)>,
-    path_tx: Sender<PathBuf>,
+    shared: Arc<SharedQueue>,
     pub cache: HashMap<PathBuf, PreloadedImage>,
     /// Recently viewed images with the quarter-turns applied to each —
     /// rotation is per-image state and must survive back-navigation so a
@@ -94,10 +107,10 @@ impl Loader {
     fn with_dims(device: Option<wgpu::Device>, queue: Option<wgpu::Queue>) -> Self {
         // Sensible default until the UI reports the real monitor size.
         let target = Arc::new(std::sync::atomic::AtomicU64::new(pack_dims(1920, 1080)));
-        let (preload_rx, path_tx) = Self::spawn_preloader(device, queue, target.clone());
+        let (preload_rx, shared) = Self::spawn_preloader(device, queue, target.clone());
         Self {
             preload_rx,
-            path_tx,
+            shared,
             cache: HashMap::new(),
             history: VecDeque::with_capacity(10),
             loading_active: false,
@@ -118,11 +131,14 @@ impl Loader {
         device: Option<wgpu::Device>,
         queue: Option<wgpu::Queue>,
         target_dims: SharedTargetDims,
-    ) -> (Receiver<(PathBuf, Option<PreloadedImage>)>, Sender<PathBuf>) {
+    ) -> (Receiver<(PathBuf, Option<PreloadedImage>)>, Arc<SharedQueue>) {
         let (preload_tx, preload_rx) = mpsc::channel::<(PathBuf, Option<PreloadedImage>)>();
-        let (path_tx, path_rx) = mpsc::channel::<PathBuf>();
+        let shared = Arc::new(SharedQueue {
+            queue: Mutex::new(VecDeque::new()),
+            condvar: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+        });
 
-        let path_rx = Arc::new(Mutex::new(path_rx));
         let device = device.map(Arc::new);
         let queue = queue.map(Arc::new);
 
@@ -130,7 +146,7 @@ impl Loader {
         // CPU the UI thread isn't using, which is what keeps dragging
         // fluid while big images decode in the background.
         for _ in 0..8 {
-            let path_rx = path_rx.clone();
+            let shared = shared.clone();
             let preload_tx = preload_tx.clone();
             let device = device.clone();
             let queue = queue.clone();
@@ -139,10 +155,15 @@ impl Loader {
             crate::fs_utils::spawn_background(move || {
                 loop {
                     let path = {
-                        let Ok(rx) = path_rx.lock() else { break };
-                        match rx.recv() {
-                            Ok(p) => p,
-                            Err(_) => break,
+                        let mut q = shared.queue.lock().unwrap();
+                        loop {
+                            if shared.shutdown.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Some(p) = q.pop_front() {
+                                break p;
+                            }
+                            q = shared.condvar.wait(q).unwrap();
                         }
                     };
 
@@ -259,7 +280,7 @@ impl Loader {
                 }
             });
         }
-        (preload_rx, path_tx)
+        (preload_rx, shared)
     }
 
     pub fn load_image(&mut self, path: PathBuf) {
@@ -270,7 +291,26 @@ impl Loader {
             return;
         }
         self.pending.insert(path.clone());
-        let _ = self.path_tx.send(path);
+        self.shared.queue.lock().unwrap().push_back(path);
+        self.shared.condvar.notify_one();
+    }
+
+    /// Re-order the decode queue to match the current fast-load window.
+    /// `ordered` is the priority sequence — the current image first,
+    /// then the window in list order. Queued entries keep their relative
+    /// priority positions; entries that fell out of the window entirely
+    /// are dropped from the queue *and* from `pending` so a later
+    /// `load_image` re-requests them if they sort back in. Decodes
+    /// already in flight on a worker can't be cancelled — they complete
+    /// into the cache and are subject to normal eviction.
+    ///
+    /// With a plain FIFO the first scan-order requests would permanently
+    /// head-of-line block the files a re-sort pulls to the front: in a
+    /// large directory the workers would plow through hundreds of stale
+    /// decodes before ever reaching the user's actual next images.
+    pub fn prioritize(&mut self, ordered: &[PathBuf]) {
+        let mut q = self.shared.queue.lock().unwrap();
+        reorder_queue(&mut q, &mut self.pending, ordered);
     }
 
     /// Forget a recorded failure so the next `load_image` retries — used
@@ -322,5 +362,89 @@ impl Loader {
 
     pub fn pop_history(&mut self) -> Option<(PreloadedImage, u8)> {
         self.history.pop_back()
+    }
+}
+
+/// Rebuild the decode queue in priority order: entries whose path is in
+/// `ordered` are queued by their rank there; everything else is dropped
+/// from the queue and from `pending` so it can be re-requested later.
+/// Pure-logic core of `Loader::prioritize`, extracted for testing.
+fn reorder_queue(
+    q: &mut VecDeque<PathBuf>,
+    pending: &mut HashSet<PathBuf>,
+    ordered: &[PathBuf],
+) {
+    if q.is_empty() {
+        return;
+    }
+    let rank: std::collections::HashMap<&PathBuf, usize> = ordered
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p, i))
+        .collect();
+    let mut entries: Vec<PathBuf> = q.drain(..).collect();
+    entries.sort_by_key(|p| rank.get(p).copied().unwrap_or(usize::MAX));
+    for p in entries {
+        if rank.contains_key(&p) {
+            q.push_back(p);
+        } else {
+            pending.remove(&p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(n: usize) -> Vec<PathBuf> {
+        (0..n).map(|i| PathBuf::from(format!("img{i}.webp"))).collect()
+    }
+
+    #[test]
+    fn reorder_follows_window_order() {
+        let ps = paths(5);
+        let mut q: VecDeque<PathBuf> = ps.iter().cloned().collect();
+        let mut pending: HashSet<PathBuf> = ps.iter().cloned().collect();
+        // Window re-sorted: img3 now first, img2 dropped out entirely.
+        let ordered = vec![ps[3].clone(), ps[1].clone(), ps[0].clone(), ps[4].clone()];
+        reorder_queue(&mut q, &mut pending, &ordered);
+        let got: Vec<&PathBuf> = q.iter().collect();
+        assert_eq!(
+            got,
+            vec![&ps[3], &ps[1], &ps[0], &ps[4]],
+            "queue must follow the new window order"
+        );
+        assert!(!q.contains(&ps[2]), "out-of-window entry must drop");
+        assert!(
+            !pending.contains(&ps[2]),
+            "dropped entry must leave pending so it can be re-requested"
+        );
+        assert!(pending.contains(&ps[3]), "kept entries stay pending");
+    }
+
+    #[test]
+    fn reorder_dropped_entry_can_be_requeued() {
+        // Regression test for the wedge case: an entry dropped by a
+        // re-sort that later sorts back into the window must be
+        // requestable again — with stale `pending` it would never decode.
+        let ps = paths(3);
+        let mut q: VecDeque<PathBuf> = ps.iter().cloned().collect();
+        let mut pending: HashSet<PathBuf> = ps.iter().cloned().collect();
+        reorder_queue(&mut q, &mut pending, &[ps[0].clone()]);
+        assert!(q.len() == 1 && !pending.contains(&ps[1]));
+        // Window shifts back: simulate load_image re-request.
+        if !pending.contains(&ps[1]) {
+            pending.insert(ps[1].clone());
+            q.push_back(ps[1].clone());
+        }
+        assert!(q.contains(&ps[1]));
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Relaxed);
+        self.shared.condvar.notify_all();
     }
 }
