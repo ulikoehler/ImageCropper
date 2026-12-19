@@ -88,6 +88,9 @@ pub struct SaveRequest {
     pub selections: Vec<(u32, u32, u32, u32)>,
     pub thumb_w: u32,
     pub thumb_h: u32,
+    /// Estimated decoded pixel bytes (w*h*4) — the saver's byte budget
+    /// uses this to bound concurrent full-res work. Inexact is fine.
+    pub est_bytes: u64,
 }
 
 pub struct SaveStatus {

@@ -380,6 +380,7 @@ fn headless_crop(args: &CropArgs, stream: ScanStream) -> Result<()> {
                 let Ok(img) = imagecropper::image_utils::decode_image_bytes(&f, &bytes) else {
                     continue;
                 };
+                let est_bytes = img.width() as u64 * img.height() as u64 * 4;
                 let out = f.with_extension(args.format.extension());
                 saver.queue_save(imagecropper::image_utils::SaveRequest {
                     path: out,
@@ -391,6 +392,7 @@ fn headless_crop(args: &CropArgs, stream: ScanStream) -> Result<()> {
                     selections: Vec::new(),
                     thumb_w: 0,
                     thumb_h: 0,
+                    est_bytes,
                 })?;
                 queued += 1;
             }

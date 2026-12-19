@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "imagecropper"
-version = "1.0.0-beta9"
+version = "1.0.0-beta10"
 dependencies = [
  "anyhow",
  "axum",

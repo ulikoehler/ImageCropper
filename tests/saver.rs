@@ -32,6 +32,7 @@ fn run_save_test(format: OutputFormat, extension: &str, quality: u8) {
             selections: Vec::new(),
             thumb_w: 0,
             thumb_h: 0,
+            est_bytes: 64,
         };
 
         saver.queue_save(request).unwrap();
@@ -85,6 +86,7 @@ fn saver_decodes_original_when_pixels_not_provided() {
             selections: Vec::new(),
             thumb_w: 0,
             thumb_h: 0,
+            est_bytes: 64,
         };
 
         saver.queue_save(request).unwrap();

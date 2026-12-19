@@ -208,6 +208,7 @@ pub fn execute(
             let bytes = std::fs::read(path)?;
             let image = crate::image_utils::decode_image_bytes(path, &bytes)
                 .map_err(|e| anyhow!("decode failed: {e}"))?;
+            let est = image.width() as u64 * image.height() as u64 * 4;
             saver.queue_save(SaveRequest {
                 path: path.to_path_buf(),
                 original_path: path.to_path_buf(),
@@ -218,6 +219,7 @@ pub fn execute(
                 selections,
                 thumb_w: tw,
                 thumb_h: th,
+                est_bytes: est,
             })?;
             // New sig is produced asynchronously by the Saver; caller polls
             // completion and emits it.
@@ -234,6 +236,7 @@ pub fn execute(
             let bytes = std::fs::read(path)?;
             let image = crate::image_utils::decode_image_bytes(path, &bytes)
                 .map_err(|e| anyhow!("decode failed: {e}"))?;
+            let est = image.width() as u64 * image.height() as u64 * 4;
             saver.queue_save(SaveRequest {
                 path: new_path.clone(),
                 original_path: path.to_path_buf(),
@@ -244,6 +247,7 @@ pub fn execute(
                 selections: Vec::new(),
                 thumb_w: 0,
                 thumb_h: 0,
+                est_bytes: est,
             })?;
             Ok((None, None))
         }

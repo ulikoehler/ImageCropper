@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, Sender},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
 };
 
@@ -23,6 +23,16 @@ use crate::{
 /// (saved path, result, optional (original_size, new_size))
 pub type SaveCompletion = (PathBuf, Result<()>, Option<(u64, u64)>);
 
+/// Shared decoded-pixel budget: total estimated full-res bytes in
+/// flight across all saver workers. Large AVIF encodes of 20+ MP
+/// images hold hundreds of MB each; letting all `-j` workers run
+/// unboundedly multiplied that and stalled the whole system in
+/// memory reclaim — including the UI thread.
+type Budget = (Mutex<u64>, Condvar);
+
+/// Total decoded-pixel bytes allowed in flight at once.
+const SAVE_MEM_CAP: u64 = 2 * 1024 * 1024 * 1024;
+
 pub struct Saver {
     save_tx: Sender<SaveRequest>,
     save_status_rx: Receiver<SaveStatus>,
@@ -38,9 +48,10 @@ impl Saver {
         let (save_status_tx, save_status_rx) = mpsc::channel();
 
         let rx = Arc::new(Mutex::new(save_rx));
+        let budget: Arc<Budget> = Arc::new((Mutex::new(0u64), Condvar::new()));
 
         for _ in 0..concurrency {
-            Self::spawn_saver_thread(rx.clone(), save_status_tx.clone());
+            Self::spawn_saver_thread(rx.clone(), save_status_tx.clone(), budget.clone());
         }
 
         Self {
@@ -55,22 +66,30 @@ impl Saver {
     /// pixels: rotation first (matching what the user saw on the rotated
     /// thumbnail), then the crop selections scaled from thumbnail
     /// coordinates into the rotated full-resolution image.
-    fn produce_output_image(req: &SaveRequest) -> Result<image::DynamicImage> {
-        let decoded = match &req.image {
-            Some(img) => (**img).clone(),
+    /// Borrow wherever possible: only rotation materializes a new
+    /// full-size copy — the previous clone-then-rotate chain allocated
+    /// two or three complete pixel copies per save, which is what
+    /// spiked memory (and with it system-wide reclaim stalls) while a
+    /// batch of large images encoded in the background.
+    fn produce_output_image(req: &SaveRequest) -> Result<std::borrow::Cow<'_, image::DynamicImage>> {
+        use std::borrow::Cow;
+        let decoded: Cow<'_, image::DynamicImage> = match &req.image {
+            Some(img) => Cow::Borrowed(&**img),
             None => {
                 let bytes = std::fs::read(&req.original_path).map_err(|e| {
                     anyhow!("Failed to read {}: {e}", req.original_path.display())
                 })?;
-                crate::image_utils::decode_image_bytes(&req.original_path, &bytes).map_err(
-                    |e| anyhow!("Failed to decode {}: {e:#}", req.original_path.display()),
-                )?
+                Cow::Owned(
+                    crate::image_utils::decode_image_bytes(&req.original_path, &bytes).map_err(
+                        |e| anyhow!("Failed to decode {}: {e:#}", req.original_path.display()),
+                    )?,
+                )
             }
         };
-        let rotated = match req.rotation % 4 {
-            1 => decoded.rotate90(),
-            2 => decoded.rotate180(),
-            3 => decoded.rotate270(),
+        let rotated: Cow<'_, image::DynamicImage> = match req.rotation % 4 {
+            1 => Cow::Owned(decoded.rotate90()),
+            2 => Cow::Owned(decoded.rotate180()),
+            3 => Cow::Owned(decoded.rotate270()),
             _ => decoded,
         };
 
@@ -105,13 +124,34 @@ impl Saver {
             return Err(anyhow!("selections too small at full resolution"));
         }
         if crops.len() == 1 {
-            Ok(crops.remove(0))
+            Ok(Cow::Owned(crops.remove(0)))
         } else {
-            Ok(crate::image_utils::combine_crops(crops))
+            Ok(Cow::Owned(crate::image_utils::combine_crops(crops)))
         }
     }
 
-    fn spawn_saver_thread(rx: Arc<Mutex<Receiver<SaveRequest>>>, tx: Sender<SaveStatus>) {
+
+    fn acquire_budget(budget: &Budget, est: u64) {
+        let mut g = budget.0.lock().unwrap();
+        // Oversized single jobs still run — blocking forever would
+        // deadlock the drain when one image alone exceeds the cap.
+        while *g + est > SAVE_MEM_CAP && *g != 0 {
+            g = budget.1.wait(g).unwrap();
+        }
+        *g += est;
+    }
+
+    fn release_budget(budget: &Budget, est: u64) {
+        let mut g = budget.0.lock().unwrap();
+        *g = g.saturating_sub(est);
+        budget.1.notify_all();
+    }
+
+    fn spawn_saver_thread(
+        rx: Arc<Mutex<Receiver<SaveRequest>>>,
+        tx: Sender<SaveStatus>,
+        budget: Arc<Budget>,
+    ) {
         crate::fs_utils::spawn_background(move || {
             loop {
                 let req = {
@@ -121,6 +161,8 @@ impl Saver {
                         Err(_) => break,
                     }
                 };
+                let est = req.est_bytes.max(1);
+                Self::acquire_budget(&budget, est);
 
                 let mut original_size: Option<u64> = None;
                 let mut new_size: Option<u64> = None;
@@ -286,6 +328,7 @@ impl Saver {
                     }
                     Ok(())
                 })();
+                Self::release_budget(&budget, est);
                 let _ = tx.send(SaveStatus {
                     path: req.path,
                     result,
@@ -363,6 +406,7 @@ mod tests {
             selections: vec![(10, 5, 20, 15)],
             thumb_w: 50,
             thumb_h: 40,
+            est_bytes: 100 * 40 * 4,
         };
         let out = Saver::produce_output_image(&req).unwrap();
         // selection (10,5,20,15) at 2x scale must crop (20,10,40,30) full-res
@@ -394,6 +438,7 @@ mod tests {
             selections: vec![(0, 0, 25, 50)],
             thumb_w: 50,
             thumb_h: 100,
+            est_bytes: 100 * 100 * 4,
         };
         let out = Saver::produce_output_image(&req).unwrap();
         assert_eq!((out.width(), out.height()), (25, 50));

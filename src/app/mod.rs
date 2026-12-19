@@ -90,6 +90,11 @@ pub struct ImageCropperApp {
     last_frame: Option<std::time::Instant>,
     /// JSON-RPC control channel (`--rpc`), if enabled.
     pub rpc: Option<crate::rpc::RpcServer>,
+    /// Async preview pipeline: generation counter + result channel.
+    /// Cropping/resizing full-resolution previews is heavy CPU work —
+    /// it runs in a background thread; the UI only loads the texture.
+    preview_job: u64,
+    preview_rx: Option<std::sync::mpsc::Receiver<(u64, egui::ColorImage, bool)>>,
     /// Last path reported via `image/changed` — dedup for notifications.
     rpc_last_path: Option<PathBuf>,
     /// Whether `preview_texture` was rendered from the full-resolution
@@ -231,6 +236,8 @@ impl ImageCropperApp {
             last_frame: None,
             rpc,
             rpc_last_path: None,
+            preview_job: 0,
+            preview_rx: None,
             image_size: egui::Vec2::new(1.0, 1.0),
             canvas,
             loader,
@@ -633,6 +640,7 @@ impl ImageCropperApp {
                             selections: Vec::new(),
                             thumb_w: self.image_size.x as u32,
                             thumb_h: self.image_size.y as u32,
+            est_bytes: self.cur_orig_dims.0 as u64 * self.cur_orig_dims.1 as u64 * 4,
                         };
 
                         match self.saver.queue_save(request) {
@@ -873,6 +881,7 @@ impl ImageCropperApp {
             selections,
             thumb_w: self.image_size.x as u32,
             thumb_h: self.image_size.y as u32,
+            est_bytes: self.cur_orig_dims.0 as u64 * self.cur_orig_dims.1 as u64 * 4,
         };
 
         if let Err(err) = self.saver.queue_save(request) {
@@ -1083,56 +1092,62 @@ impl ImageCropperApp {
             return;
         }
 
-        let from_full = self.current_full.is_some();
-        let final_image = if let Some(full) = self.current_full.clone() {
-            let (tw, th) = (image.width() as f64, image.height() as f64);
-            let (fw, fh) = (full.width() as f64, full.height() as f64);
-            if tw <= 0.0 || th <= 0.0 {
-                return;
-            }
-            let crops: Vec<DynamicImage> = bounds
-                .iter()
-                .map(|&(x, y, w, h)| {
-                    let rx = ((x as f64 * fw / tw) as u32).min(full.width().saturating_sub(1));
-                    let ry = ((y as f64 * fh / th) as u32).min(full.height().saturating_sub(1));
-                    let rw = ((w as f64 * fw / tw).round() as u32)
-                        .min(full.width() - rx)
-                        .max(1);
-                    let rh = ((h as f64 * fh / th).round() as u32)
-                        .min(full.height() - ry)
-                        .max(1);
-                    full.crop_imm(rx, ry, rw, rh)
-                })
-                .collect();
-            let combined = if crops.len() == 1 {
-                crops[0].clone()
+        let full = self.current_full.clone();
+        let from_full = full.is_some();
+        self.preview_job += 1;
+        let gen = self.preview_job;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.preview_rx = Some(rx);
+        let _ = ctx;
+        crate::fs_utils::spawn_background(move || {
+            let final_image = if let Some(full) = full {
+                let (tw, th) = (image.width() as f64, image.height() as f64);
+                let (fw, fh) = (full.width() as f64, full.height() as f64);
+                if tw <= 0.0 || th <= 0.0 {
+                    return;
+                }
+                let crops: Vec<DynamicImage> = bounds
+                    .iter()
+                    .map(|&(x, y, w, h)| {
+                        let rx = ((x as f64 * fw / tw) as u32).min(full.width().saturating_sub(1));
+                        let ry = ((y as f64 * fh / th) as u32).min(full.height().saturating_sub(1));
+                        let rw = ((w as f64 * fw / tw).round() as u32)
+                            .min(full.width() - rx)
+                            .max(1);
+                        let rh = ((h as f64 * fh / th).round() as u32)
+                            .min(full.height() - ry)
+                            .max(1);
+                        full.crop_imm(rx, ry, rw, rh)
+                    })
+                    .collect();
+                let mut crops = crops;
+                let combined = if crops.len() == 1 {
+                    crops.remove(0)
+                } else {
+                    combine_crops(crops)
+                };
+                // Full-res crops can be enormous — cap the texture at a
+                // screen-friendly size; the saved output is unaffected.
+                resize_to_fit(combined, 2048, 2048)
             } else {
-                combine_crops(crops)
+                let crops: Vec<DynamicImage> = bounds
+                    .iter()
+                    .map(|&(x, y, w, h)| image.crop_imm(x, y, w, h))
+                    .collect();
+                if crops.len() == 1 {
+                    crops[0].clone()
+                } else {
+                    combine_crops(crops)
+                }
             };
-            // Full-res crops can be enormous — cap the texture at a
-            // screen-friendly size; the saved output is unaffected.
-            resize_to_fit(combined, 2048, 2048)
-        } else {
-            let crops: Vec<DynamicImage> = bounds
-                .iter()
-                .map(|&(x, y, w, h)| image.crop_imm(x, y, w, h))
-                .collect();
-            if crops.len() == 1 {
-                crops[0].clone()
-            } else {
-                combine_crops(crops)
-            }
-        };
-
-        self.preview_from_full = from_full;
+            let color_image = to_color_image(&final_image);
+            let _ = tx.send((gen, color_image, from_full));
+        });
         log::debug!(
-            "preview generated from {} ({} selections)",
-            if from_full { "full-res" } else { "thumbnail" },
-            bounds.len()
+            "preview job {} spawned from {}",
+            gen,
+            if from_full { "full-res" } else { "thumbnail" }
         );
-        let color_image = to_color_image(&final_image);
-        self.preview_texture =
-            Some(ctx.load_texture("preview-texture", color_image, egui::TextureOptions::LINEAR));
     }
 }
 
@@ -1172,6 +1187,27 @@ impl App for ImageCropperApp {
         self.last_frame = Some(now);
 
         self.loader.update();
+
+        // Preview results from the background crop/resize worker —
+        // only the texture upload happens here.
+        if let Some(rx) = &self.preview_rx {
+            let mut got = Vec::new();
+            while let Ok(r) = rx.try_recv() {
+                got.push(r);
+            }
+            for (gen, color, from_full) in got {
+                // Stale generations are dropped: the user re-triggered
+                // the preview (or moved on) since they were queued.
+                if gen == self.preview_job {
+                    self.preview_from_full = from_full;
+                    self.preview_texture = Some(ctx.load_texture(
+                        "preview-texture",
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
 
         // Full-resolution pickup for the current image. Pixels are
         // fetched ONLY on demand (preview open — the saver decodes the
@@ -1717,6 +1753,7 @@ impl App for ImageCropperApp {
             } else {
                 self.preview_texture = None;
                 self.preview_from_full = false;
+                self.preview_rx = None;
 
                 if let Some((id, _)) = &self.texture {
                     let metrics = ImageMetrics::new(response.rect, self.image_size);
