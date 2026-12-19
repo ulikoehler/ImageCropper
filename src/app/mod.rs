@@ -1062,7 +1062,16 @@ impl App for ImageCropperApp {
             // hovering near the window edge would otherwise be evicted
             // and re-decoded over and over.
             let grace_end = (start + self.preload * 2).min(self.files.len());
-            self.loader.evict_outside(&self.files[start..grace_end]);
+            // The keep-set must include the CURRENT image: its decode
+            // completes into the cache while it is outside the preload
+            // window (which starts at current+1), so evicting from
+            // `start` would drop it in the very frame it arrives —
+            // before the pickup below ever runs — and the re-requested
+            // decode would be evicted again, forever ("endless loading"
+            // at full decode load). This bit hard on slow storage where
+            // decodes take seconds.
+            let evict_start = self.current_index.min(grace_end);
+            self.loader.evict_outside(&self.files[evict_start..grace_end]);
         }
 
         // Background EXIF tail sort — splice when it lands. Paths that
