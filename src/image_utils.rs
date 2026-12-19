@@ -56,6 +56,15 @@ pub struct PreloadedImage {
     pub texture_gen_duration: std::time::Duration,
 }
 
+impl PreloadedImage {
+    /// Approximate host-RAM footprint of the cached copies (full-res +
+    /// screen-sized display), excluding GPU textures. Drives the
+    /// loader's byte-bounded eviction.
+    pub fn host_bytes(&self) -> u64 {
+        self.full.as_bytes().len() as u64 + self.image.as_bytes().len() as u64
+    }
+}
+
 /// A save job: take the already-decoded full-resolution pixels, apply the
 /// accumulated rotation, then crop the selections and encode. Selections
 /// are in the coordinate space of the displayed screen-sized thumbnail the

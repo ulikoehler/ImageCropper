@@ -95,10 +95,12 @@ pub struct ScanArgs {
     pub parallel: usize,
 
     /// How many images ahead of the current one must keep their
-    /// screen-sized GPU-downscaled copy cached in RAM — the fast-load
+    /// full-res + screen-sized copies cached in RAM — the fast-load
     /// window. Survives re-sorting of the file list since the cache is
     /// keyed by path and the window is re-evaluated every frame.
-    #[arg(long, default_value_t = 32)]
+    /// Full-res copies of large images are hundreds of MB each, so the
+    /// default stays small; `--cache-mb` caps the total by bytes.
+    #[arg(long, default_value_t = 8)]
     pub preload: usize,
 
     /// Stop scanning after this many images were found (0 = no limit).
@@ -243,6 +245,13 @@ pub struct CropArgs {
     #[arg(long = "no-skip-unloadable", default_value_t = false)]
     pub no_skip_unloadable: bool,
 
+    /// Host-RAM budget for preloaded full-res + display copies, in MiB.
+    /// Window entries beyond the budget are evicted furthest-future
+    /// first — large images (hundreds of MB decoded) can otherwise
+    /// exhaust RAM and freeze the whole desktop via swap.
+    #[arg(long = "cache-mb", default_value_t = 8192)]
+    pub cache_mb: u64,
+
     #[command(flatten)]
     pub headless: HeadlessArgs,
 }
@@ -275,6 +284,10 @@ pub struct AlbumArgs {
     /// advancing past them when cropping from the album (default: skip)
     #[arg(long = "no-skip-unloadable", default_value_t = false)]
     pub no_skip_unloadable: bool,
+
+    /// Host-RAM budget for preloaded full-res + display copies, in MiB.
+    #[arg(long = "cache-mb", default_value_t = 8192)]
+    pub cache_mb: u64,
 
     #[command(flatten)]
     pub headless: HeadlessArgs,

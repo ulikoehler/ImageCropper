@@ -343,14 +343,28 @@ impl Loader {
         self.cache.remove(path)
     }
 
-    /// Drop cached copies whose paths are not in the fast-load window.
-    /// Preloads that became irrelevant (deleted files, re-sorted tails,
-    /// jumps) would otherwise accumulate for the whole session. In-flight
-    /// requests are kept — cancelling them mid-decode isn't possible, and
-    /// they complete into a cache entry the next eviction pass drops.
-    pub fn evict_outside(&mut self, window: &[PathBuf]) {
+    /// Drop cached copies outside the fast-load window, then enforce a
+    /// host-RAM budget: full-res + display copies of large images are
+    /// hundreds of MB each, so a count-based window alone can exhaust
+    /// RAM (swap death freezes the whole desktop). Window entries are
+    /// evicted furthest-future first; the current image sits at the
+    /// front and is the last to go. In-flight requests are kept —
+    /// cancelling them mid-decode isn't possible, and they complete
+    /// into a cache entry the next eviction pass drops.
+    pub fn evict_outside(&mut self, window: &[PathBuf], budget: u64) {
         let keep: std::collections::HashSet<&PathBuf> = window.iter().collect();
         self.cache.retain(|path, _| keep.contains(path));
+        let mut total: u64 = self.cache.values().map(PreloadedImage::host_bytes).sum();
+        if total > budget {
+            for path in window.iter().rev() {
+                if total <= budget {
+                    break;
+                }
+                if let Some(entry) = self.cache.remove(path) {
+                    total -= entry.host_bytes();
+                }
+            }
+        }
     }
 
     pub fn push_history(&mut self, image: PreloadedImage, rotation: u8) {

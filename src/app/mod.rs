@@ -60,6 +60,9 @@ pub struct AppOptions {
     /// Automatically advance past images that fail to decode. When false
     /// the error state stays on screen until the user moves on.
     pub skip_unloadable: bool,
+    /// Host-RAM budget for the preloaded full-res + display copies, in
+    /// MiB. Window entries beyond it are evicted furthest-future first.
+    pub cache_mb: u64,
 }
 
 pub struct ImageCropperApp {
@@ -74,6 +77,8 @@ pub struct ImageCropperApp {
     pub preload: usize,
     /// Auto-advance past images whose decode fails (see `--no-skip-unloadable`).
     pub skip_unloadable: bool,
+    /// Host-RAM budget for cached preloads in MiB (see `--cache-mb`).
+    pub cache_mb: u64,
     pub image: Option<DynamicImage>,
     pub texture: Option<(egui::TextureId, wgpu::Texture)>,
     pub preview_texture: Option<egui::TextureHandle>,
@@ -186,6 +191,7 @@ impl ImageCropperApp {
             resave: options.resave,
             preload: options.preload,
             skip_unloadable: options.skip_unloadable,
+            cache_mb: options.cache_mb,
             verbose: options.verbose,
             benchmark: options.benchmark,
             format: options.format,
@@ -1068,6 +1074,7 @@ impl App for ImageCropperApp {
             // hovering near the window edge would otherwise be evicted
             // and re-decoded over and over.
             let grace_end = (start + self.preload * 2).min(self.files.len());
+            let cache_budget = self.cache_mb.saturating_mul(1024 * 1024);
             // The keep-set must include the CURRENT image: its decode
             // completes into the cache while it is outside the preload
             // window (which starts at current+1), so evicting from
@@ -1077,7 +1084,8 @@ impl App for ImageCropperApp {
             // at full decode load). This bit hard on slow storage where
             // decodes take seconds.
             let evict_start = self.current_index.min(grace_end);
-            self.loader.evict_outside(&self.files[evict_start..grace_end]);
+            self.loader
+                .evict_outside(&self.files[evict_start..grace_end], cache_budget);
         }
 
         // Background EXIF tail sort — splice when it lands. Paths that

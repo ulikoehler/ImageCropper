@@ -116,6 +116,7 @@ fn run_crop(args: CropArgs) -> Result<()> {
         embedded: false,
         preload: args.scan.preload,
         skip_unloadable: !args.no_skip_unloadable,
+        cache_mb: args.cache_mb,
     };
     let mut scan_slot = Some(scan);
 
@@ -175,6 +176,7 @@ fn run_album(args: AlbumArgs) -> Result<()> {
             embedded: true,
             preload: args.scan.preload,
             skip_unloadable: !args.no_skip_unloadable,
+            cache_mb: args.cache_mb,
         },
     };
 
