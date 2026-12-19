@@ -67,6 +67,20 @@ pub struct AppOptions {
     pub rpc: bool,
 }
 
+/// Times a block and logs a warning when it exceeds the threshold.
+/// UI-thread stall hunting: every suspect section of `ui()` is wrapped.
+macro_rules! timed {
+    ($name:expr, $thresh_ms:expr, $body:expr) => {{
+        let __t = std::time::Instant::now();
+        let __r = $body;
+        let __d = __t.elapsed();
+        if __d > std::time::Duration::from_millis($thresh_ms) {
+            log::warn!("slow ui section [{}] took {:?}", $name, __d);
+        }
+        __r
+    }};
+}
+
 pub struct ImageCropperApp {
     pub files: Vec<PathBuf>,
     pub current_index: usize,
@@ -407,6 +421,7 @@ impl ImageCropperApp {
     /// from scan-event metadata rather than fresh stats.
     fn live_sort_files(&mut self) {
         use crate::cli::SortOrder as S;
+        let __t = std::time::Instant::now();
         let floor = (self.current_index + 1).min(self.files.len());
         let meta = &self.scan_meta;
         let tail = &mut self.files[floor..];
@@ -424,6 +439,16 @@ impl ImageCropperApp {
         }
         if self.scan_inverse && self.scan_order != S::Randomize {
             tail.reverse();
+        }
+        let __d = __t.elapsed();
+        let __tail_len = tail.len();
+        if __d > std::time::Duration::from_millis(100) {
+            log::warn!(
+                "slow ui section [live_sort_files] took {:?} (files={}, tail={})",
+                __d,
+                self.files.len(),
+                __tail_len
+            );
         }
     }
 
@@ -476,7 +501,7 @@ impl ImageCropperApp {
         render_state: Option<&RenderState>,
     ) -> Result<()> {
         let start = std::time::Instant::now();
-        self.loader.update();
+        timed!("loader_update_in_load", 100, self.loader.update());
         let path = self
             .current_path()
             .ok_or_else(|| anyhow!("No images remaining"))?
@@ -798,7 +823,7 @@ impl ImageCropperApp {
                 println!("Dry run: would move {} to {}", path.display(), TRASH_DIR);
             }
             self.status = format!("Dry run: skipped deleting {}", path.display());
-            self.advance(ctx, render_state);
+            timed!("advance", 100, self.advance(ctx, render_state));
             return;
         }
 
@@ -1013,7 +1038,7 @@ impl ImageCropperApp {
                 Ok(json!({"ok": true}))
             }
             "back" => {
-                self.go_back(ctx, render_state);
+                timed!("go_back", 100, self.go_back(ctx, render_state));
                 Ok(json!({"ok": true}))
             }
             "skip" => {
@@ -1059,7 +1084,7 @@ impl ImageCropperApp {
                 Ok(json!({"ok": true}))
             }
             "delete" => {
-                self.delete_current(ctx, render_state);
+                timed!("delete_current", 100, self.delete_current(ctx, render_state));
                 Ok(json!({"ok": true}))
             }
             "quit" => {
@@ -1196,7 +1221,7 @@ impl App for ImageCropperApp {
         }
         self.last_frame = Some(now);
 
-        self.loader.update();
+        timed!("loader_update_drain", 100, self.loader.update());
 
         // Preview results from the background crop/resize worker —
         // only the texture upload happens here.
@@ -1247,7 +1272,7 @@ impl App for ImageCropperApp {
         // the initial image load (creation may have found an empty list).
         let had_files = !self.files.is_empty();
         if !self.is_exiting {
-            self.drain_scan();
+            timed!("drain_scan", 150, self.drain_scan());
         }
         if !self.scan_done {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1255,7 +1280,7 @@ impl App for ImageCropperApp {
         // Keep polling so a Ctrl-C is noticed even while idle.
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
         if !self.is_exiting && !had_files && !self.files.is_empty() {
-            let _ = self.load_current_image(ctx, render_state);
+            timed!("load_current_image_initial", 150, self.load_current_image(ctx, render_state));
         }
 
         // Preload the fast-load window — skip outputs whose save is still
@@ -1271,6 +1296,7 @@ impl App for ImageCropperApp {
         if !self.is_exiting && !self.files.is_empty() {
             let start = self.current_index + 1;
             let end = (start + self.preload).min(self.files.len());
+            timed!("preload_window_loop", 100, {
             for i in start..end {
                 if let Some(path) = self.files.get(i) {
                     if !self.saver.is_pending(path) {
@@ -1278,6 +1304,7 @@ impl App for ImageCropperApp {
                     }
                 }
             }
+            });
             // Re-order the decode queue to the current window — the
             // current image first (a cache miss there is what the user
             // is staring at), then the window in list order. A scan-time
@@ -1289,7 +1316,7 @@ impl App for ImageCropperApp {
                 priority.push(cur.to_path_buf());
             }
             priority.extend(self.files[start..end].iter().cloned());
-            self.loader.prioritize(&priority);
+            timed!("prioritize", 100, self.loader.prioritize(&priority));
             // Evict cached copies that fell out of the window — skipped
             // entries (deleted files, re-sorted tails) would otherwise pile
             // up for the whole session. Grace margin of one extra window:
@@ -1307,8 +1334,8 @@ impl App for ImageCropperApp {
             // at full decode load). This bit hard on slow storage where
             // decodes take seconds.
             let evict_start = self.current_index.min(grace_end);
-            self.loader
-                .evict_outside(&self.files[evict_start..grace_end], cache_budget);
+            timed!("evict_outside", 100, self.loader
+                .evict_outside(&self.files[evict_start..grace_end], cache_budget));
         }
 
         // Background EXIF tail sort — splice when it lands. Paths that
@@ -1368,7 +1395,7 @@ impl App for ImageCropperApp {
         }
 
         // Check for save completions
-        for (path, result, sizes) in self.saver.check_completions() {
+        for (path, result, sizes) in timed!("saver_check_completions", 100, self.saver.check_completions()) {
             match result {
                 Err(err) => {
                     let msg = format!("Error saving {}: {err:#}", path.display());
@@ -1596,7 +1623,7 @@ impl App for ImageCropperApp {
 
         if keys.save_selection {
             self.exit_attempt_count = 0;
-            if self.crop_selections(ctx, render_state) {
+            if timed!("crop_selections", 150, self.crop_selections(ctx, render_state)) {
                 // crop_selections now advances automatically
                 self.canvas.clear();
             }
@@ -1720,7 +1747,7 @@ impl App for ImageCropperApp {
                     && !self.preview_from_full
                     && self.current_full.is_some();
                 if self.preview_texture.is_none() || wants_upgrade {
-                    self.generate_preview(ctx);
+                    timed!("generate_preview_spawn", 100, self.generate_preview(ctx));
                 }
 
                 if let Some(texture) = &self.preview_texture {
