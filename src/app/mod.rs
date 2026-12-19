@@ -81,6 +81,74 @@ macro_rules! timed {
     }};
 }
 
+/// Frame checkpoint recorder: on slow frames the Drop impl prints the
+/// top inter-checkpoint gaps, so a stall localizes to the code between
+/// two marks in a single run — no per-section thresholds needed.
+struct UiCkpt {
+    t0: std::time::Instant,
+    pts: Vec<(&'static str, std::time::Instant)>,
+    min0: u64,
+    maj0: u64,
+}
+
+fn fault_counts() -> (u64, u64) {
+    // /proc/self/stat after ')': state ppid pgrp session tty tpgid flags
+    // minflt cminflt majflt — indices 7 and 9 in the token stream.
+    if let Ok(s) = std::fs::read_to_string("/proc/self/stat") {
+        if let Some((_, tail)) = s.rsplit_once(')') {
+            let toks: Vec<&str> = tail.split_whitespace().collect();
+            let minf = toks.get(7).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let majf = toks.get(9).and_then(|v| v.parse().ok()).unwrap_or(0);
+            return (minf, majf);
+        }
+    }
+    (0, 0)
+}
+
+impl UiCkpt {
+    fn new() -> Self {
+        let (min0, maj0) = fault_counts();
+        Self { t0: std::time::Instant::now(), pts: Vec::with_capacity(48), min0, maj0 }
+    }
+    fn mark(&mut self, label: &'static str) {
+        self.pts.push((label, std::time::Instant::now()));
+    }
+}
+
+impl Drop for UiCkpt {
+    fn drop(&mut self) {
+        let total = self.t0.elapsed();
+        if total < std::time::Duration::from_millis(200) {
+            return;
+        }
+        let (min1, maj1) = fault_counts();
+        // Deltas between consecutive marks; the first segment runs from
+        // t0 to the first mark.
+        let mut segs: Vec<(std::time::Duration, String)> = Vec::new();
+        let mut prev_t = self.t0;
+        let mut prev_l = "ui-start";
+        for (label, t) in &self.pts {
+            segs.push((*t - prev_t, format!("{} -> {}", prev_l, label)));
+            prev_t = *t;
+            prev_l = label;
+        }
+        segs.push((std::time::Instant::now() - prev_t, format!("{} -> ui-end", prev_l)));
+        segs.sort_by_key(|(d, _)| std::cmp::Reverse(*d));
+        let top: Vec<String> = segs
+            .iter()
+            .take(4)
+            .map(|(d, s)| format!("{:?} [{}]", d, s))
+            .collect();
+        log::warn!(
+            "ui() slow frame {:?} — top segments: {} | faults: minflt={} majflt={}",
+            total,
+            top.join(", "),
+            min1 - self.min0,
+            maj1 - self.maj0
+        );
+    }
+}
+
 pub struct ImageCropperApp {
     pub files: Vec<PathBuf>,
     pub current_index: usize,
@@ -1190,16 +1258,35 @@ impl App for ImageCropperApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
-        struct UiTimer(std::time::Instant);
+        // Page-fault accounting: if a slow ui() frame faults heavily, the
+        // kernel was reclaiming memory (swap pressure) and the time is
+        // distributed across thousands of faults — no single instrumented
+        // section trips its threshold. Zero faults means real CPU work in
+        // un-instrumented code.
+        fn majflt() -> u64 {
+            std::fs::read_to_string("/proc/self/stat")
+                .ok()
+                .and_then(|s| s.rsplit_once(')').map(|(_, t)| t.to_string()))
+                .and_then(|t| t.split_whitespace().nth(9).map(str::to_string))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        }
+        struct UiTimer(std::time::Instant, u64);
         impl Drop for UiTimer {
             fn drop(&mut self) {
                 let dur = self.0.elapsed();
                 if dur > std::time::Duration::from_millis(200) {
-                    log::warn!("ui() body itself took {:?} — stall is INSIDE ui thread work", dur);
+                    let faults = majflt().saturating_sub(self.1);
+                    log::warn!(
+                        "ui() body itself took {:?} — stall is INSIDE ui thread work (major_page_faults={})",
+                        dur,
+                        faults
+                    );
                 }
             }
         }
-        let _ui_timer = UiTimer(std::time::Instant::now());
+        let _ui_timer = UiTimer(std::time::Instant::now(), majflt());
+        let mut __ck = UiCkpt::new();
         let ctx = &ui.ctx().clone();
         let render_state = frame.wgpu_render_state();
         let close_requested = ctx.input(|i| i.viewport().close_requested());
@@ -1223,6 +1310,7 @@ impl App for ImageCropperApp {
 
         timed!("loader_update_drain", 100, self.loader.update());
 
+        __ck.mark("pre-preview-drain");
         // Preview results from the background crop/resize worker —
         // only the texture upload happens here.
         if let Some(rx) = &self.preview_rx {
@@ -1244,6 +1332,7 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("preview-drained");
         // Full-resolution pickup for the current image. Pixels are
         // fetched ONLY on demand (preview open — the saver decodes the
         // file itself when nothing is cached): a thumbnail-only cache
@@ -1258,6 +1347,7 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("fullres-pickup");
         // Point the decode workers at the real screen size once — the
         // monitor resolution is only known after the first frame.
         if !self.dims_reported {
@@ -1268,6 +1358,7 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("dims-reported");
         // Stream in directory-scan results; the first arrival kicks off
         // the initial image load (creation may have found an empty list).
         let had_files = !self.files.is_empty();
@@ -1283,6 +1374,7 @@ impl App for ImageCropperApp {
             timed!("load_current_image_initial", 150, self.load_current_image(ctx, render_state));
         }
 
+        __ck.mark("scan-drained");
         // Preload the fast-load window — skip outputs whose save is still
         // in flight: the path is already in `files` but doesn't exist on
         // disk until the saver renames it into place. The window is
@@ -1338,6 +1430,7 @@ impl App for ImageCropperApp {
                 .evict_outside(&self.files[evict_start..grace_end], cache_budget));
         }
 
+        __ck.mark("preload-window-done");
         // Background EXIF tail sort — splice when it lands. Paths that
         // left the tail meanwhile (advances/deletes) are filtered out,
         // so the frozen past stays untouched.
@@ -1365,6 +1458,7 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("exif-splice-done");
         // Check for deletion completions — statistics and verbose output
         // land here since the actual trash/unlink runs on the pool.
         if let Some(deleter) = self.deleter.as_mut() {
@@ -1394,6 +1488,7 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("deletions-done");
         // Check for save completions
         for (path, result, sizes) in timed!("saver_check_completions", 100, self.saver.check_completions()) {
             match result {
@@ -1455,11 +1550,13 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("saves-done");
         if self.exit_attempt_count > 0 && self.pending_background() == 0 {
             self.request_shutdown(ctx);
             return;
         }
 
+        __ck.mark("shutdown-check");
         // If image is not loaded, check if it arrived in cache — or if
         // the load failed, surface the error once instead of sitting on
         // "Loading…" forever.
@@ -1479,6 +1576,7 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("load-pickup-done");
         // Auto-skip unloadable images: once the failure is known, move on
         // immediately instead of parking on the error screen. At most one
         // image per frame — a run of already-failed entries (preloads
@@ -1594,6 +1692,7 @@ impl App for ImageCropperApp {
             return;
         }
 
+        __ck.mark("auto-skip-done");
         let keys = Self::handle_keyboard(ctx);
 
         if keys.escape || close_requested {
@@ -1621,6 +1720,7 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("keys-read");
         if keys.save_selection {
             self.exit_attempt_count = 0;
             if timed!("crop_selections", 150, self.crop_selections(ctx, render_state)) {
@@ -1688,6 +1788,7 @@ impl App for ImageCropperApp {
         // JSON-RPC control channel: drain requests, dispatch on the UI
         // thread (they need ctx/render_state), then notify subscribers
         // when the current image changed.
+        __ck.mark("keys-processed");
         if let Some(rpc) = &self.rpc {
             let mut pending = Vec::new();
             while let Ok(req) = rpc.inbox.try_recv() {
@@ -1720,6 +1821,7 @@ impl App for ImageCropperApp {
             }
         }
 
+        __ck.mark("rpc-done-pre-render");
         egui::CentralPanel::default().show(ui, |ui| {
             let (response, painter) =
                 ui.allocate_painter(ui.available_size(), egui::Sense::hover());
