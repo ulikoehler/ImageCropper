@@ -64,8 +64,15 @@ impl Deleter {
             done.push(DeleteResult { path, result });
         }
         if self.pending.is_empty() && !self.cleanup.is_empty() {
-            remove_previews_for_many(self.cleanup.iter().map(PathBuf::as_path));
-            self.cleanup.clear();
+            // Preview purging scans `.imagecropper-previews` directories —
+            // a network round-trip per entry on slow mounts, which froze
+            // the UI for seconds when run inline here. It is best-effort
+            // cache hygiene (orphaned previews are harmless: lookups are
+            // signature-validated), so it belongs on a background thread.
+            let batch = std::mem::take(&mut self.cleanup);
+            crate::fs_utils::spawn_background(move || {
+                remove_previews_for_many(batch.iter().map(PathBuf::as_path));
+            });
         }
         done
     }

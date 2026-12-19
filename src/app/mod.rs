@@ -1371,7 +1371,7 @@ impl App for ImageCropperApp {
         // Keep polling so a Ctrl-C is noticed even while idle.
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
         if !self.is_exiting && !had_files && !self.files.is_empty() {
-            timed!("load_current_image_initial", 150, self.load_current_image(ctx, render_state));
+            let _ = timed!("load_current_image_initial", 150, self.load_current_image(ctx, render_state));
         }
 
         __ck.mark("scan-drained");
