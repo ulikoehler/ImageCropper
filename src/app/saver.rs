@@ -56,7 +56,17 @@ impl Saver {
     /// thumbnail), then the crop selections scaled from thumbnail
     /// coordinates into the rotated full-resolution image.
     fn produce_output_image(req: &SaveRequest) -> Result<image::DynamicImage> {
-        let decoded = (*req.image).clone();
+        let decoded = match &req.image {
+            Some(img) => (**img).clone(),
+            None => {
+                let bytes = std::fs::read(&req.original_path).map_err(|e| {
+                    anyhow!("Failed to read {}: {e}", req.original_path.display())
+                })?;
+                crate::image_utils::decode_image_bytes(&req.original_path, &bytes).map_err(
+                    |e| anyhow!("Failed to decode {}: {e:#}", req.original_path.display()),
+                )?
+            }
+        };
         let rotated = match req.rotation % 4 {
             1 => decoded.rotate90(),
             2 => decoded.rotate180(),
@@ -121,12 +131,12 @@ impl Saver {
                         original_size = Some(meta.len());
                     }
 
-                    let backed_up_path = backup_original(&req.original_path)?;
-
-                    // Apply rotation + crops to the full-resolution pixels
-                    // decoded once at load time — never the display
-                    // thumbnail, never a second decode.
+                    // Decode/transform BEFORE backup moves the source —
+                    // thumbnail-only requests re-read `original_path`
+                    // inside `produce_output_image`.
                     let output_image = Self::produce_output_image(&req)?;
+
+                    let backed_up_path = backup_original(&req.original_path)?;
 
                     // Save to temp file first
                     let parent = req
@@ -348,7 +358,7 @@ mod tests {
             original_path: src.clone(),
             quality: 90,
             format: OutputFormat::Png,
-            image: std::sync::Arc::new(full.clone()),
+            image: Some(std::sync::Arc::new(full.clone())),
             rotation: 0,
             selections: vec![(10, 5, 20, 15)],
             thumb_w: 50,
@@ -379,7 +389,7 @@ mod tests {
             original_path: src.clone(),
             quality: 90,
             format: OutputFormat::Png,
-            image: std::sync::Arc::new(full),
+            image: Some(std::sync::Arc::new(full)),
             rotation: 1,
             selections: vec![(0, 0, 25, 50)],
             thumb_w: 50,

@@ -43,7 +43,7 @@ fn history_keeps_only_ten_entries() {
                 file_size: 0,
                 orig_width: 1,
                 orig_height: 1,
-                full: std::sync::Arc::new(solid_image(1, 1, [0, 0, 0, 255])),
+                full: Some(std::sync::Arc::new(solid_image(1, 1, [0, 0, 0, 255]))),
                 color_image: Some(color_image),
                 texture: None,
                 load_duration: Duration::default(),

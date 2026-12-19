@@ -42,11 +42,11 @@ pub struct PreloadedImage {
     /// orig/image at save time so every operation lands on full resolution.
     pub orig_width: u32,
     pub orig_height: u32,
-    /// The full-resolution decode, decoded exactly once and shared by
-    /// reference — display, history and save all use the same allocation.
-    /// Every operation (crop, rotate, encode) runs on these pixels; the
-    /// screen-sized `image` is purely a display accelerator.
-    pub full: std::sync::Arc<DynamicImage>,
+    /// The full-resolution decode, when this entry was produced in
+    /// full mode. Preload-window entries are thumbnail-only (`None`) to
+    /// keep the cache small; the loader re-decodes on demand via
+    /// `ensure_full` and the saver falls back to reading the file.
+    pub full: Option<std::sync::Arc<DynamicImage>>,
     pub color_image: Option<egui::ColorImage>,
     pub texture: Option<wgpu::Texture>,
     pub load_duration: std::time::Duration,
@@ -61,7 +61,10 @@ impl PreloadedImage {
     /// screen-sized display), excluding GPU textures. Drives the
     /// loader's byte-bounded eviction.
     pub fn host_bytes(&self) -> u64 {
-        self.full.as_bytes().len() as u64 + self.image.as_bytes().len() as u64
+        self.full
+            .as_ref()
+            .map_or(0, |f| f.as_bytes().len() as u64)
+            + self.image.as_bytes().len() as u64
     }
 }
 
@@ -75,9 +78,10 @@ pub struct SaveRequest {
     pub original_path: PathBuf,
     pub quality: u8,
     pub format: OutputFormat,
-    /// The full-resolution source pixels — decoded once at load time and
-    /// passed through, never re-decoded at save time.
-    pub image: std::sync::Arc<DynamicImage>,
+    /// The full-resolution source pixels when already decoded; `None`
+    /// makes the saver read and decode `original_path` itself in the
+    /// background (memory-tight path for thumbnail-only cache entries).
+    pub image: Option<std::sync::Arc<DynamicImage>>,
     /// Quarter-turns clockwise applied to the displayed image since load.
     pub rotation: u8,
     /// Crop rectangles (x, y, w, h) in rotated-thumbnail pixels; empty = whole image.

@@ -46,6 +46,14 @@ systemd-run --user --scope --quiet -p MemoryMax=6G --unit ic-build --collect \
   N` (default 32) is the fast-load window; it is re-evaluated every frame
   against the current file order, so re-sorting the tail just re-points
   the requests.
+- Memory architecture: the preload cache stores screen-sized
+  thumbnails ONLY (`PreloadedImage.full` is `None` for window
+  entries). Full-res pixels are fetched on demand via
+  `Loader::ensure_full`/`full_for` (bounded `full_map`, cap 16) for
+  the current image + history; `SaveRequest.image: Option` — `None`
+  makes the saver re-read/decode `original_path` itself (decode runs
+  BEFORE `backup_original` moves the file). Preview crops the thumb
+  first, upgrades to full-res when it lands (spinner while pending).
 - Playwright E2E: `cd e2e && npx playwright test` (chromium already installed
   under `~/.cache/ms-playwright`; the config launches `imagecropper album
   --serve=127.0.0.1:8790 -G -m e2e/.move-target e2e/.fixtures` itself and

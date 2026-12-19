@@ -19,7 +19,7 @@ use crate::{
         ConversionStats, TRASH_DIR,
     },
     image_utils::{
-        combine_crops, to_color_image, OutputFormat, PreloadedImage,
+        combine_crops, resize_to_fit, to_color_image, OutputFormat, PreloadedImage,
         SaveRequest,
     },
     ui::{ImageMetrics, KeyboardState},
@@ -82,6 +82,10 @@ pub struct ImageCropperApp {
     pub image: Option<DynamicImage>,
     pub texture: Option<(egui::TextureId, wgpu::Texture)>,
     pub preview_texture: Option<egui::TextureHandle>,
+    /// Whether `preview_texture` was rendered from the full-resolution
+    /// decode (vs. the display thumbnail). Used to trigger the
+    /// thumb → full upgrade once the on-demand decode lands.
+    preview_from_full: bool,
     pub image_size: egui::Vec2,
     pub canvas: Canvas,
     pub loader: Loader,
@@ -198,6 +202,7 @@ impl ImageCropperApp {
             image: None,
             texture: None,
             preview_texture: None,
+            preview_from_full: false,
             image_size: egui::Vec2::new(1.0, 1.0),
             canvas,
             loader,
@@ -462,7 +467,10 @@ impl ImageCropperApp {
             self.current_file_size = Some(preloaded.file_size);
             self.rotation = 0;
             self.cur_orig_dims = (preloaded.orig_width, preloaded.orig_height);
-            self.current_full = Some(preloaded.full.clone());
+            self.current_full = preloaded.full.clone();
+            if self.current_full.is_none() {
+                self.loader.ensure_full(&path);
+            }
             self.canvas.clear();
 
             let texture_start = std::time::Instant::now();
@@ -599,14 +607,14 @@ impl ImageCropperApp {
                     .extension()
                     .is_some_and(|e| e.to_ascii_lowercase() != self.format.extension())
                 {
-                    if let Some(full) = self.current_full.clone() {
+                    {
                         let output_path = path.with_extension(self.format.extension());
                         let request = SaveRequest {
                             path: output_path.clone(),
                             original_path: path.clone(),
                             quality: self.quality,
                             format: self.format,
-                            image: full,
+                            image: self.current_full.clone(),
                             rotation: self.rotation,
                             selections: Vec::new(),
                             thumb_w: self.image_size.x as u32,
@@ -639,7 +647,7 @@ impl ImageCropperApp {
         }
 
         // Cache current image before moving
-        if let (Some(path), Some(image), Some((_id, texture)), Some(full)) = (
+        if let (Some(path), Some(image), Some((_id, texture)), full) = (
             self.current_path().map(Path::to_path_buf),
             self.image.clone(),
             self.texture.as_ref(),
@@ -711,7 +719,7 @@ impl ImageCropperApp {
                 self.current_file_size = Some(entry.file_size);
                 self.rotation = hist_rotation;
                 self.cur_orig_dims = (entry.orig_width, entry.orig_height);
-                self.current_full = Some(entry.full.clone());
+                self.current_full = entry.full.clone();
                 self.image_size =
                     egui::Vec2::new(entry.image.width() as f32, entry.image.height() as f32);
                 self.canvas.clear();
@@ -817,10 +825,10 @@ impl ImageCropperApp {
     }
 
     fn crop_selections(&mut self, ctx: &egui::Context, render_state: Option<&RenderState>) -> bool {
-        let Some(full) = self.current_full.clone() else {
+        if self.image.is_none() {
             self.status = "Image not loaded".into();
             return false;
-        };
+        }
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
             self.status = "No image selected".into();
             return false;
@@ -850,7 +858,7 @@ impl ImageCropperApp {
             original_path: path.clone(),
             quality: self.quality,
             format: self.format,
-            image: full,
+            image: self.current_full.clone(),
             rotation: self.rotation,
             selections,
             thumb_w: self.image_size.x as u32,
@@ -962,30 +970,70 @@ impl ImageCropperApp {
         }
     }
 
+    /// Render the preview. Selections live in display-thumbnail pixels.
+    /// Fast path: crop the thumbnail immediately so the preview is
+    /// instant. If the on-demand full-resolution decode is already
+    /// available, crop that instead (coordinates scaled up) and cap the
+    /// result at a sane texture size; the caller re-invokes this once
+    /// the full decode lands while the preview is still open.
     fn generate_preview(&mut self, ctx: &egui::Context) {
         let Some(image) = self.image.clone() else {
             return;
         };
 
-        let mut crops = Vec::new();
-        for selection in &self.canvas.selections {
-            if let Some((x, y, w, h)) = selection.to_u32_bounds() {
-                if w > 0 && h > 0 {
-                    crops.push(image.crop_imm(x, y, w, h));
-                }
-            }
-        }
-
-        if crops.is_empty() {
+        let bounds: Vec<(u32, u32, u32, u32)> = self
+            .canvas
+            .selections
+            .iter()
+            .filter_map(|s| s.to_u32_bounds())
+            .filter(|&(_, _, w, h)| w > 0 && h > 0)
+            .collect();
+        if bounds.is_empty() {
             return;
         }
 
-        let final_image = if crops.len() == 1 {
-            crops[0].clone()
+        let from_full = self.current_full.is_some();
+        let final_image = if let Some(full) = self.current_full.clone() {
+            let (tw, th) = (image.width() as f64, image.height() as f64);
+            let (fw, fh) = (full.width() as f64, full.height() as f64);
+            if tw <= 0.0 || th <= 0.0 {
+                return;
+            }
+            let crops: Vec<DynamicImage> = bounds
+                .iter()
+                .map(|&(x, y, w, h)| {
+                    let rx = ((x as f64 * fw / tw) as u32).min(full.width().saturating_sub(1));
+                    let ry = ((y as f64 * fh / th) as u32).min(full.height().saturating_sub(1));
+                    let rw = ((w as f64 * fw / tw).round() as u32)
+                        .min(full.width() - rx)
+                        .max(1);
+                    let rh = ((h as f64 * fh / th).round() as u32)
+                        .min(full.height() - ry)
+                        .max(1);
+                    full.crop_imm(rx, ry, rw, rh)
+                })
+                .collect();
+            let combined = if crops.len() == 1 {
+                crops[0].clone()
+            } else {
+                combine_crops(crops)
+            };
+            // Full-res crops can be enormous — cap the texture at a
+            // screen-friendly size; the saved output is unaffected.
+            resize_to_fit(combined, 2048, 2048)
         } else {
-            combine_crops(crops)
+            let crops: Vec<DynamicImage> = bounds
+                .iter()
+                .map(|&(x, y, w, h)| image.crop_imm(x, y, w, h))
+                .collect();
+            if crops.len() == 1 {
+                crops[0].clone()
+            } else {
+                combine_crops(crops)
+            }
         };
 
+        self.preview_from_full = from_full;
         let color_image = to_color_image(&final_image);
         self.preview_texture =
             Some(ctx.load_texture("preview-texture", color_image, egui::TextureOptions::LINEAR));
@@ -1011,6 +1059,19 @@ impl App for ImageCropperApp {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
 
         self.loader.update();
+
+        // Full-resolution pickup for the current image: thumbnail-only
+        // cache entries display instantly, but crop/preview/save need
+        // the real pixels — fetch them on demand in the background.
+        if let Some(path) = self.current_path().map(Path::to_path_buf) {
+            if self.current_full.is_none() {
+                if let Some(full) = self.loader.full_for(&path) {
+                    self.current_full = Some(full);
+                } else {
+                    self.loader.ensure_full(&path);
+                }
+            }
+        }
 
         // Point the decode workers at the real screen size once — the
         // monitor resolution is only known after the first frame.
@@ -1438,7 +1499,13 @@ impl App for ImageCropperApp {
             };
 
             if keys.preview && !self.canvas.selections.is_empty() {
-                if self.preview_texture.is_none() {
+                // Upgrade a thumbnail-based preview once the full-res
+                // decode lands — but only while the preview is still
+                // open, per the fast-first-then-refine contract.
+                let wants_upgrade = self.preview_texture.is_some()
+                    && !self.preview_from_full
+                    && self.current_full.is_some();
+                if self.preview_texture.is_none() || wants_upgrade {
                     self.generate_preview(ctx);
                 }
 
@@ -1458,9 +1525,30 @@ impl App for ImageCropperApp {
                         egui::FontId::proportional(20.0),
                         Color32::YELLOW,
                     );
+
+                    // Still waiting on the full-res decode — show a
+                    // spinner over the thumbnail-quality preview.
+                    let full_pending = !self.preview_from_full
+                        && self.current_full.is_none()
+                        && self
+                            .current_path()
+                            .is_some_and(|p| !self.loader.full_failed(p));
+                    if full_pending {
+                        let center = response.rect.center();
+                        ui.ctx().request_repaint();
+                        let side = 48.0_f32;
+                        egui::Spinner::new()
+                            .size(side)
+                            .color(Color32::WHITE)
+                            .paint_at(
+                                ui,
+                                egui::Rect::from_center_size(center, egui::vec2(side, side)),
+                            );
+                    }
                 }
             } else {
                 self.preview_texture = None;
+                self.preview_from_full = false;
 
                 if let Some((id, _)) = &self.texture {
                     let metrics = ImageMetrics::new(response.rect, self.image_size);

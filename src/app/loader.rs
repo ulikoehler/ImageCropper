@@ -29,34 +29,61 @@ fn unpack_dims(p: u64) -> (u32, u32) {
 /// decode+resize in one session first, CPU decode with a GPU Lanczos
 /// downscale second, pure CPU resize last. Returns the display image and
 /// the full-resolution source dimensions.
+/// `want_full=false` produces only the screen-sized display copy —
+/// preload-window entries never need the full-res pixels, and skipping
+/// the JPEG full-res readback saves hundreds of MB per image. Full-res
+/// fetches (`ensure_full`) decode again with `want_full=true`; the saver
+/// independently re-reads the file when even that is unavailable.
 fn produce_screen_image(
     path: &std::path::Path,
     bytes: &[u8],
     tw: u32,
     th: u32,
-) -> anyhow::Result<(image::DynamicImage, image::DynamicImage, u32, u32)> {
-    // JPEG on the GPU: one decode session yields both the screen-sized
-    // Lanczos copy and the full-resolution readback — no second decode.
+    want_full: bool,
+) -> anyhow::Result<(Option<image::DynamicImage>, Option<image::DynamicImage>, u32, u32)> {
+    // JPEG on the GPU: one decode session yields the screen-sized
+    // Lanczos copy and — only when wanted — the full-resolution readback.
     if let Some(s) = crate::gpujpeg::open(bytes) {
         let (ow, oh) = (s.width, s.height);
-        if let (Some(thumb), Some((full_rgba, fw, fh))) =
-            (s.resize_image_rgba(tw, th), s.read_full_rgba())
-        {
-            if let Some(full_img) = image::RgbaImage::from_raw(fw, fh, full_rgba) {
-                return Ok((thumb, image::DynamicImage::ImageRgba8(full_img), ow, oh));
-            }
+        let full = if want_full {
+            s.read_full_rgba().and_then(|(full_rgba, fw, fh)| {
+                image::RgbaImage::from_raw(fw, fh, full_rgba)
+                    .map(image::DynamicImage::ImageRgba8)
+            })
+        } else {
+            None
+        };
+        if let Some(thumb) = s.resize_image_rgba(tw, th) {
+            return Ok((Some(thumb), full, ow, oh));
         }
     }
     let full = decode_image_bytes(path, bytes)?;
     let (ow, oh) = (full.width(), full.height());
     let rgba = full.to_rgba8();
-    if let Some((out, sw, sh)) = crate::gpujpeg::resize_rgba_external(&rgba, ow, oh, tw, th) {
-        if let Some(small) = image::RgbaImage::from_raw(sw, sh, out) {
-            return Ok((image::DynamicImage::ImageRgba8(small), full, ow, oh));
+    let thumb = if let Some((out, sw, sh)) =
+        crate::gpujpeg::resize_rgba_external(&rgba, ow, oh, tw, th)
+    {
+        image::RgbaImage::from_raw(sw, sh, out)
+            .map(image::DynamicImage::ImageRgba8)
+            .unwrap_or_else(|| resize_to_fit(image::DynamicImage::ImageRgba8(rgba.clone()), tw, th))
+    } else {
+        resize_to_fit(image::DynamicImage::ImageRgba8(rgba), tw, th)
+    };
+    let full = want_full.then_some(full);
+    Ok((Some(thumb), full, ow, oh))
+}
+
+/// Full-res-only decode for `ensure_full`: same decode paths as
+/// [`produce_screen_image`] but returns just the full-resolution image.
+fn produce_full_image(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
+    if let Some(s) = crate::gpujpeg::open(bytes) {
+        if let Some((full_rgba, fw, fh)) = s.read_full_rgba() {
+            if let Some(img) = image::RgbaImage::from_raw(fw, fh, full_rgba) {
+                return Ok(image::DynamicImage::ImageRgba8(img));
+            }
         }
     }
-    let thumb = resize_to_fit(image::DynamicImage::ImageRgba8(rgba), tw, th);
-    Ok((thumb, full, ow, oh))
+    decode_image_bytes(path, bytes).map_err(Into::into)
 }
 
 /// Work queue shared with the decode workers. Unlike a plain FIFO
@@ -65,14 +92,30 @@ fn produce_screen_image(
 /// queue in the new window order so decode effort always goes to the
 /// images the user will actually reach first — instead of plowing
 /// through stale scan-order entries while the needed files wait.
+/// Bound on retained full-resolution fetches — covers the current
+/// image plus recently visited ones (history holds its own `Arc`
+/// clones) without letting browsed-through images accumulate
+/// hundreds of MB each.
+const FULL_MAP_CAP: usize = 16;
+
+/// Queue item: path + whether the worker should also produce the
+/// full-resolution pixels (`true` = `ensure_full` fetch, `false` =
+/// thumbnail-only preload).
 struct SharedQueue {
-    queue: Mutex<VecDeque<PathBuf>>,
+    queue: Mutex<VecDeque<(PathBuf, bool)>>,
     condvar: Condvar,
     shutdown: AtomicBool,
 }
 
 pub struct Loader {
     preload_rx: Receiver<(PathBuf, Option<PreloadedImage>)>,
+    full_rx: Receiver<(PathBuf, Option<std::sync::Arc<image::DynamicImage>>)>,
+    /// Full-res pixels fetched on demand, keyed by path. Bounded —
+    /// entries beyond [`FULL_MAP_CAP`] evict oldest-first.
+    full_map: HashMap<PathBuf, std::sync::Arc<image::DynamicImage>>,
+    full_order: VecDeque<PathBuf>,
+    pending_full: HashSet<PathBuf>,
+    full_failed: HashSet<PathBuf>,
     shared: Arc<SharedQueue>,
     pub cache: HashMap<PathBuf, PreloadedImage>,
     /// Recently viewed images with the quarter-turns applied to each —
@@ -107,9 +150,14 @@ impl Loader {
     fn with_dims(device: Option<wgpu::Device>, queue: Option<wgpu::Queue>) -> Self {
         // Sensible default until the UI reports the real monitor size.
         let target = Arc::new(std::sync::atomic::AtomicU64::new(pack_dims(1920, 1080)));
-        let (preload_rx, shared) = Self::spawn_preloader(device, queue, target.clone());
+        let (preload_rx, full_rx, shared) = Self::spawn_preloader(device, queue, target.clone());
         Self {
             preload_rx,
+            full_rx,
+            full_map: HashMap::new(),
+            full_order: VecDeque::new(),
+            pending_full: HashSet::new(),
+            full_failed: HashSet::new(),
             shared,
             cache: HashMap::new(),
             history: VecDeque::with_capacity(10),
@@ -131,8 +179,14 @@ impl Loader {
         device: Option<wgpu::Device>,
         queue: Option<wgpu::Queue>,
         target_dims: SharedTargetDims,
-    ) -> (Receiver<(PathBuf, Option<PreloadedImage>)>, Arc<SharedQueue>) {
+    ) -> (
+        Receiver<(PathBuf, Option<PreloadedImage>)>,
+        Receiver<(PathBuf, Option<std::sync::Arc<image::DynamicImage>>)>,
+        Arc<SharedQueue>,
+    ) {
         let (preload_tx, preload_rx) = mpsc::channel::<(PathBuf, Option<PreloadedImage>)>();
+        let (full_tx, full_rx) =
+            mpsc::channel::<(PathBuf, Option<std::sync::Arc<image::DynamicImage>>)>();
         let shared = Arc::new(SharedQueue {
             queue: Mutex::new(VecDeque::new()),
             condvar: Condvar::new(),
@@ -148,13 +202,14 @@ impl Loader {
         for _ in 0..8 {
             let shared = shared.clone();
             let preload_tx = preload_tx.clone();
+            let full_tx = full_tx.clone();
             let device = device.clone();
             let queue = queue.clone();
             let target_dims = target_dims.clone();
 
             crate::fs_utils::spawn_background(move || {
                 loop {
-                    let path = {
+                    let (path, want_full) = {
                         let mut q = shared.queue.lock().unwrap();
                         loop {
                             if shared.shutdown.load(Ordering::Relaxed) {
@@ -175,6 +230,23 @@ impl Loader {
 
                     match file_bytes {
                         Ok(bytes) => {
+                            // Full-res fetches skip thumbnail production
+                            // entirely — the display copy is already cached.
+                            if want_full {
+                                match produce_full_image(&path, &bytes) {
+                                    Ok(full) => {
+                                        let _ = full_tx.send((
+                                            path,
+                                            Some(std::sync::Arc::new(full)),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        eprintln!("Failed to decode {}: {err:#}", path.display());
+                                        let _ = full_tx.send((path, None));
+                                    }
+                                }
+                                continue;
+                            }
                             let decode_start = Instant::now();
                             // Decode + downscale straight to screen size —
                             // on the GPU wherever possible: JPEGs decode and
@@ -185,14 +257,16 @@ impl Loader {
                             let (tw, th) = unpack_dims(
                                 target_dims.load(std::sync::atomic::Ordering::Relaxed),
                             );
-                            let produced = produce_screen_image(&path, &bytes, tw, th);
+                            let produced = produce_screen_image(&path, &bytes, tw, th, false);
                             let decode_duration = decode_start.elapsed();
                             let file_size = bytes.len() as u64;
                             drop(bytes); // Free memory early
 
                             match produced {
-                                Ok((image, full, orig_width, orig_height)) => {
+                                Ok((image, _full, orig_width, orig_height)) => {
                                     let resize_duration = decode_duration;
+                                    let image = image
+                                        .expect("produce_screen_image always yields a thumbnail");
 
                                     let (texture, texture_gen_duration) =
                                         if let (Some(device), Some(queue)) = (&device, &queue) {
@@ -251,7 +325,7 @@ impl Loader {
                                                 file_size,
                                                 orig_width,
                                                 orig_height,
-                                                full: std::sync::Arc::new(full),
+                                                full: None,
                                                 color_image: None,
                                                 texture,
                                                 load_duration,
@@ -280,7 +354,7 @@ impl Loader {
                 }
             });
         }
-        (preload_rx, shared)
+        (preload_rx, full_rx, shared)
     }
 
     pub fn load_image(&mut self, path: PathBuf) {
@@ -291,8 +365,43 @@ impl Loader {
             return;
         }
         self.pending.insert(path.clone());
-        self.shared.queue.lock().unwrap().push_back(path);
+        self.shared
+            .queue
+            .lock()
+            .unwrap()
+            .push_back((path, false));
         self.shared.condvar.notify_one();
+    }
+
+    /// Queue a full-resolution decode for `path` (idempotent). The
+    /// result lands in [`Self::full_map`] on the next [`Self::update`].
+    /// Used when a thumbnail-only cache entry becomes the current image
+    /// and crop/preview/save needs the real pixels.
+    pub fn ensure_full(&mut self, path: &std::path::Path) {
+        let path = path.to_path_buf();
+        if self.full_map.contains_key(&path)
+            || self.pending_full.contains(&path)
+            || self.full_failed.contains(&path)
+        {
+            return;
+        }
+        self.pending_full.insert(path.clone());
+        self.shared.queue.lock().unwrap().push_back((path, true));
+        self.shared.condvar.notify_one();
+    }
+
+    /// Full-res pixels for `path`, if a fetch already completed.
+    pub fn full_for(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<std::sync::Arc<image::DynamicImage>> {
+        self.full_map.get(path).cloned()
+    }
+
+    /// Whether the on-demand full-res decode for `path` failed — lets
+    /// the UI stop showing a loading indicator that can never resolve.
+    pub fn full_failed(&self, path: &std::path::Path) -> bool {
+        self.full_failed.contains(path)
     }
 
     /// Re-order the decode queue to match the current fast-load window.
@@ -326,6 +435,26 @@ impl Loader {
     }
 
     pub fn update(&mut self) {
+        while let Ok((path, full)) = self.full_rx.try_recv() {
+            self.pending_full.remove(&path);
+            match full {
+                Some(img) => {
+                    if self.full_map.insert(path.clone(), img).is_none() {
+                        self.full_order.push_back(path);
+                    }
+                    while self.full_map.len() > FULL_MAP_CAP {
+                        if let Some(old) = self.full_order.pop_front() {
+                            self.full_map.remove(&old);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    self.full_failed.insert(path);
+                }
+            }
+        }
         while let Ok((path, entry)) = self.preload_rx.try_recv() {
             self.pending.remove(&path);
             match entry {
@@ -384,7 +513,7 @@ impl Loader {
 /// from the queue and from `pending` so it can be re-requested later.
 /// Pure-logic core of `Loader::prioritize`, extracted for testing.
 fn reorder_queue(
-    q: &mut VecDeque<PathBuf>,
+    q: &mut VecDeque<(PathBuf, bool)>,
     pending: &mut HashSet<PathBuf>,
     ordered: &[PathBuf],
 ) {
@@ -396,12 +525,15 @@ fn reorder_queue(
         .enumerate()
         .map(|(i, p)| (p, i))
         .collect();
-    let mut entries: Vec<PathBuf> = q.drain(..).collect();
-    entries.sort_by_key(|p| rank.get(p).copied().unwrap_or(usize::MAX));
-    for p in entries {
-        if rank.contains_key(&p) {
-            q.push_back(p);
-        } else {
+    let mut entries: Vec<(PathBuf, bool)> = q.drain(..).collect();
+    entries.sort_by_key(|(p, _)| rank.get(p).copied().unwrap_or(usize::MAX));
+    for (p, want_full) in entries {
+        // Full-res fetches keep their relative position; thumbnail
+        // requests are reordered to match the current window.
+        if want_full || rank.contains_key(&p) {
+            q.push_back((p.clone(), want_full));
+        }
+        if !want_full && !rank.contains_key(&p) {
             pending.remove(&p);
         }
     }
@@ -418,18 +550,23 @@ mod tests {
     #[test]
     fn reorder_follows_window_order() {
         let ps = paths(5);
-        let mut q: VecDeque<PathBuf> = ps.iter().cloned().collect();
+        let mut q: VecDeque<(PathBuf, bool)> =
+            ps.iter().cloned().map(|p| (p, false)).collect();
         let mut pending: HashSet<PathBuf> = ps.iter().cloned().collect();
         // Window re-sorted: img3 now first, img2 dropped out entirely.
         let ordered = vec![ps[3].clone(), ps[1].clone(), ps[0].clone(), ps[4].clone()];
         reorder_queue(&mut q, &mut pending, &ordered);
-        let got: Vec<&PathBuf> = q.iter().collect();
+        let got: Vec<&(PathBuf, bool)> = q.iter().collect();
+        let got_paths: Vec<&PathBuf> = got.iter().map(|(p, _)| p).collect();
         assert_eq!(
-            got,
+            got_paths,
             vec![&ps[3], &ps[1], &ps[0], &ps[4]],
             "queue must follow the new window order"
         );
-        assert!(!q.contains(&ps[2]), "out-of-window entry must drop");
+        assert!(
+            !q.iter().any(|(p, _)| *p == ps[2]),
+            "out-of-window entry must drop"
+        );
         assert!(
             !pending.contains(&ps[2]),
             "dropped entry must leave pending so it can be re-requested"
@@ -443,16 +580,17 @@ mod tests {
         // re-sort that later sorts back into the window must be
         // requestable again — with stale `pending` it would never decode.
         let ps = paths(3);
-        let mut q: VecDeque<PathBuf> = ps.iter().cloned().collect();
+        let mut q: VecDeque<(PathBuf, bool)> =
+            ps.iter().cloned().map(|p| (p, false)).collect();
         let mut pending: HashSet<PathBuf> = ps.iter().cloned().collect();
         reorder_queue(&mut q, &mut pending, &[ps[0].clone()]);
         assert!(q.len() == 1 && !pending.contains(&ps[1]));
         // Window shifts back: simulate load_image re-request.
         if !pending.contains(&ps[1]) {
             pending.insert(ps[1].clone());
-            q.push_back(ps[1].clone());
+            q.push_back((ps[1].clone(), false));
         }
-        assert!(q.contains(&ps[1]));
+        assert!(q.iter().any(|(p, _)| *p == ps[1]));
     }
 }
 

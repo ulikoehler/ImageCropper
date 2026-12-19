@@ -369,7 +369,7 @@ fn headless_crop(args: &CropArgs, stream: ScanStream) -> Result<()> {
                     original_path: f.clone(),
                     quality: args.quality,
                     format: args.format,
-                    image: std::sync::Arc::new(img),
+                    image: Some(std::sync::Arc::new(img)),
                     rotation: 0,
                     selections: Vec::new(),
                     thumb_w: 0,
