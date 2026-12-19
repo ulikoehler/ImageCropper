@@ -253,6 +253,12 @@ pub struct CropArgs {
     #[arg(long, default_value_t = false)]
     pub benchmark: bool,
 
+    /// Enable the JSON-RPC control channel (NDJSON over TCP on
+    /// 127.0.0.1, ephemeral port printed at startup) for scripted
+    /// driving of the UI.
+    #[arg(long, default_value_t = false)]
+    pub rpc: bool,
+
     /// Keep unloadable images on screen instead of automatically
     /// advancing past them (default: skip them)
     #[arg(long = "no-skip-unloadable", default_value_t = false)]

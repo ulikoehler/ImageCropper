@@ -4,6 +4,7 @@ pub mod cli;
 pub mod fs_utils;
 pub mod gpujpeg;
 pub mod image_utils;
+pub mod rpc;
 pub mod selection;
 pub mod server;
 pub mod ui;

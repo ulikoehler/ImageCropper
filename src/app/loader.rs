@@ -603,7 +603,21 @@ mod tests {
 
 impl Drop for Loader {
     fn drop(&mut self) {
+        self.begin_shutdown();
+    }
+}
+
+impl Loader {
+    /// Stop all decode work: workers finish their current item, drop
+    /// the rest of the queue and exit. Used when the app starts
+    /// shutting down — preloaded thumbnails are useless once exiting,
+    /// and pending saves/deletes don't need the loader (the saver
+    /// re-reads the file itself). Idempotent.
+    pub fn begin_shutdown(&mut self) {
         self.shared.shutdown.store(true, Ordering::Relaxed);
+        self.shared.queue.lock().unwrap().clear();
         self.shared.condvar.notify_all();
+        self.pending.clear();
+        self.pending_full.clear();
     }
 }

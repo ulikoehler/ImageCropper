@@ -63,6 +63,8 @@ pub struct AppOptions {
     /// Host-RAM budget for the preloaded full-res + display copies, in
     /// MiB. Window entries beyond it are evicted furthest-future first.
     pub cache_mb: u64,
+    /// Enable the JSON-RPC control channel (`--rpc`).
+    pub rpc: bool,
 }
 
 pub struct ImageCropperApp {
@@ -86,7 +88,10 @@ pub struct ImageCropperApp {
     /// call — gaps beyond the repaint cadence mean the UI thread (or
     /// the GPU underneath it) stalled.
     last_frame: Option<std::time::Instant>,
-    last_auto_advance: std::time::Instant,
+    /// JSON-RPC control channel (`--rpc`), if enabled.
+    pub rpc: Option<crate::rpc::RpcServer>,
+    /// Last path reported via `image/changed` — dedup for notifications.
+    rpc_last_path: Option<PathBuf>,
     /// Whether `preview_texture` was rendered from the full-resolution
     /// decode (vs. the display thumbnail). Used to trigger the
     /// thumb → full upgrade once the on-demand decode lands.
@@ -192,6 +197,21 @@ impl ImageCropperApp {
             None => (None, crate::cli::SortOrder::Filename, false),
         };
         let files_seen = files.iter().cloned().collect();
+        let rpc = if options.rpc {
+            match crate::rpc::RpcServer::spawn() {
+                Ok(s) => {
+                    println!("RPC control listening on 127.0.0.1:{}", s.port);
+                    log::info!("rpc control listening on 127.0.0.1:{}", s.port);
+                    Some(s)
+                }
+                Err(e) => {
+                    log::warn!("rpc enable failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut app = Self {
             files,
             current_index: 0,
@@ -209,7 +229,8 @@ impl ImageCropperApp {
             preview_texture: None,
             preview_from_full: false,
             last_frame: None,
-            last_auto_advance: std::time::Instant::now(),
+            rpc,
+            rpc_last_path: None,
             image_size: egui::Vec2::new(1.0, 1.0),
             canvas,
             loader,
@@ -957,6 +978,89 @@ impl ImageCropperApp {
         }
     }
 
+    /// Dispatch one JSON-RPC request. Commands mirror the keyboard
+    /// actions; `select` takes normalized (0..1) image coordinates.
+    fn rpc_dispatch(
+        &mut self,
+        method: &str,
+        params: &serde_json::Value,
+        ctx: &egui::Context,
+        render_state: Option<&RenderState>,
+    ) -> std::result::Result<serde_json::Value, String> {
+        use serde_json::json;
+        let num = |k: &str| params.get(k).and_then(|v| v.as_f64());
+        match method {
+            "ping" => Ok(json!({"pong": true})),
+            "status" => Ok(json!({
+                "index": self.current_index,
+                "total": self.files.len(),
+                "path": self.current_path(),
+                "image_loaded": self.image.is_some(),
+                "pending_saves": self.saver.pending_saves.len(),
+                "status": self.status,
+            })),
+            "next" => {
+                self.advance(ctx, render_state);
+                Ok(json!({"ok": true}))
+            }
+            "back" => {
+                self.go_back(ctx, render_state);
+                Ok(json!({"ok": true}))
+            }
+            "skip" => {
+                self.advance_inner(ctx, render_state, true);
+                Ok(json!({"ok": true}))
+            }
+            "save" => Ok(json!({"saved": self.crop_selections(ctx, render_state)})),
+            "rotate" => {
+                let cw = params.get("dir").and_then(|v| v.as_str()) != Some("ccw");
+                self.rotate_current_image(ctx, render_state, cw);
+                Ok(json!({"ok": true}))
+            }
+            "select" => {
+                let (Some(x), Some(y), Some(w), Some(h)) =
+                    (num("x"), num("y"), num("w"), num("h"))
+                else {
+                    return Err("select needs x,y,w,h (normalized 0..1)".into());
+                };
+                let (iw, ih) = (self.image_size.x, self.image_size.y);
+                if iw <= 0.0 || ih <= 0.0 {
+                    return Err("no image loaded".into());
+                }
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2((x * iw as f64) as f32, (y * ih as f64) as f32),
+                    egui::pos2(((x + w) * iw as f64) as f32, ((y + h) * ih as f64) as f32),
+                );
+                if params.get("append").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    // keep existing selections
+                } else {
+                    self.canvas.selections.clear();
+                }
+                self.canvas.selections.push(crate::selection::Selection { rect });
+                Ok(json!({"ok": true, "selections": self.canvas.selections.len()}))
+            }
+            "select_all" => {
+                self.canvas.selections.push(crate::selection::Selection {
+                    rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), self.image_size),
+                });
+                Ok(json!({"ok": true}))
+            }
+            "clear" => {
+                self.canvas.clear();
+                Ok(json!({"ok": true}))
+            }
+            "delete" => {
+                self.delete_current(ctx, render_state);
+                Ok(json!({"ok": true}))
+            }
+            "quit" => {
+                self.request_shutdown(ctx);
+                Ok(json!({"ok": true}))
+            }
+            _ => Err(format!("unknown method {method}")),
+        }
+    }
+
     /// Render the preview. Selections live in display-thumbnail pixels.
     /// Fast path: crop the thumbnail immediately so the preview is
     /// instant. If the on-demand full-resolution decode is already
@@ -1069,17 +1173,6 @@ impl App for ImageCropperApp {
 
         self.loader.update();
 
-        // Benchmark auto-advance: simulate a user flipping forward
-        // every few seconds so navigation costs are measurable
-        // unattended.
-        if self.benchmark
-            && self.image.is_some()
-            && now.duration_since(self.last_auto_advance) > std::time::Duration::from_millis(2500)
-        {
-            self.last_auto_advance = now;
-            self.advance(ctx, render_state);
-        }
-
         // Full-resolution pickup for the current image. Pixels are
         // fetched ONLY on demand (preview open — the saver decodes the
         // file itself when nothing is cached): a thumbnail-only cache
@@ -1107,13 +1200,15 @@ impl App for ImageCropperApp {
         // Stream in directory-scan results; the first arrival kicks off
         // the initial image load (creation may have found an empty list).
         let had_files = !self.files.is_empty();
-        self.drain_scan();
+        if !self.is_exiting {
+            self.drain_scan();
+        }
         if !self.scan_done {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         // Keep polling so a Ctrl-C is noticed even while idle.
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        if !had_files && !self.files.is_empty() {
+        if !self.is_exiting && !had_files && !self.files.is_empty() {
             let _ = self.load_current_image(ctx, render_state);
         }
 
@@ -1127,7 +1222,7 @@ impl App for ImageCropperApp {
         // the current image IS `None` — and that is exactly when the
         // priority reorder matters most, because the file the user is
         // staring at must jump the decode queue.
-        if !self.files.is_empty() {
+        if !self.is_exiting && !self.files.is_empty() {
             let start = self.current_index + 1;
             let end = (start + self.preload).min(self.files.len());
             for i in start..end {
@@ -1336,6 +1431,13 @@ impl App for ImageCropperApp {
         if self.finished || crate::fs_utils::sigint_received() {
             self.is_exiting = true;
         }
+        if self.is_exiting {
+            // Decode work is useless once exiting — kill the loader so
+            // workers stop pulling new files instead of churning through
+            // the whole preload queue while saves drain. Pending saves
+            // and deletes don't need it (the saver re-reads sources).
+            self.loader.begin_shutdown();
+        }
 
         if self.is_exiting {
             if self.pending_background() == 0 {
@@ -1509,6 +1611,41 @@ impl App for ImageCropperApp {
         }
 
         self.canvas.handle_arrow_movement(&keys, self.image_size);
+
+        // JSON-RPC control channel: drain requests, dispatch on the UI
+        // thread (they need ctx/render_state), then notify subscribers
+        // when the current image changed.
+        if let Some(rpc) = &self.rpc {
+            let mut pending = Vec::new();
+            while let Ok(req) = rpc.inbox.try_recv() {
+                pending.push(req);
+            }
+            for req in pending {
+                let result = self.rpc_dispatch(&req.method, &req.params, ctx, render_state);
+                let resp = match result {
+                    Ok(v) => serde_json::json!({"jsonrpc":"2.0","id":req.id,"result":v}),
+                    Err(m) => serde_json::json!({"jsonrpc":"2.0","id":req.id,
+                        "error":{"code":-32603,"message":m}}),
+                };
+                let _ = req.reply.send(format!("{}\n", resp));
+            }
+        }
+        if let Some(rpc) = &self.rpc {
+            let cur = self.current_path().map(Path::to_path_buf);
+            if cur != self.rpc_last_path {
+                self.rpc_last_path = cur.clone();
+                if let Some(p) = cur {
+                    rpc.notify(
+                        "image/changed",
+                        serde_json::json!({
+                            "index": self.current_index,
+                            "total": self.files.len(),
+                            "path": p,
+                        }),
+                    );
+                }
+            }
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             let (response, painter) =
