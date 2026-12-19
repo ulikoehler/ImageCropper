@@ -424,6 +424,25 @@ impl GpuCtx {
             );
             return None;
         }
+        // wgpu caps every dispatch dimension at 65535 workgroups — huge
+        // images (many restart intervals, giant dimensions) would fail
+        // encoder validation and panic. Fall back to CPU like above.
+        let max_dispatch = [
+            u64::from(n_iv_v.iter().copied().max().unwrap_or(0)).div_ceil(32),
+            u64::from(fg.total_blocks.max(0) as u64).div_ceil(64),
+            u64::from(ow).div_ceil(16),
+            u64::from(oh).div_ceil(16),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        if max_dispatch > 65535 {
+            j.scans = scans;
+            eprintln!(
+                "gpujpeg: dispatch {max_dispatch} groups exceeds 65535 — CPU fallback"
+            );
+            return None;
+        }
 
         let iv_buf = buf(
             dev,
@@ -733,7 +752,10 @@ impl GpuCtx {
         let need = (u64::from(out_w) * u64::from(in_h) * 4)
             .max(u64::from(out_w) * u64::from(out_h) * 4)
             .max(pack_size);
-        if need > self.bound_limit() {
+        if need > self.bound_limit()
+            || out_w.div_ceil(8) > 65535
+            || out_h.div_ceil(8) > 65535
+        {
             return None;
         }
         let pack_buf = buf(
@@ -955,7 +977,10 @@ impl GpuCtx {
     ) -> Option<wgpu::Buffer> {
         let need = (u64::from(out_w) * u64::from(in_h) * 4)
             .max(u64::from(out_w) * u64::from(out_h) * 4);
-        if need > self.bound_limit() {
+        if need > self.bound_limit()
+            || out_w.div_ceil(8) > 65535
+            || out_h.div_ceil(8) > 65535
+        {
             return None;
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
