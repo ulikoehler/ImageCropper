@@ -233,8 +233,14 @@ impl Loader {
                             // Full-res fetches skip thumbnail production
                             // entirely — the display copy is already cached.
                             if want_full {
+                                let full_start = Instant::now();
                                 match produce_full_image(&path, &bytes) {
                                     Ok(full) => {
+                                        log::info!(
+                                            "full-res decode done {} in {:?}",
+                                            path.display(),
+                                            full_start.elapsed()
+                                        );
                                         let _ = full_tx.send((
                                             path,
                                             Some(std::sync::Arc::new(full)),
@@ -385,6 +391,7 @@ impl Loader {
         {
             return;
         }
+        log::debug!("ensure_full queued {}", path.display());
         self.pending_full.insert(path.clone());
         self.shared.queue.lock().unwrap().push_back((path, true));
         self.shared.condvar.notify_one();

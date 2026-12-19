@@ -16,6 +16,8 @@ default = ["avif-decode"]
 avif-decode = ["image/avif-native"]
 
 [dependencies]
+log = "0.4"
+env_logger = "0.11"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }

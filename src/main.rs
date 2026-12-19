@@ -15,6 +15,21 @@ use imagecropper::server::{run_server, ServeMode, ServerState};
 fn main() -> Result<()> {
     imagecropper::fs_utils::install_sigint_handler();
     let cli = Cli::parse();
+    // Timestamped logging: always on for `-v`/`--benchmark`,
+    // overridable via RUST_LOG (e.g. RUST_LOG=imagecropper=debug).
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(v) => v,
+        Err(_) => {
+            if cli.command.wants_info_logging() {
+                "imagecropper=info".to_string()
+            } else {
+                "imagecropper=warn".to_string()
+            }
+        }
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter))
+        .format_timestamp_millis()
+        .init();
     match cli.command {
         Commands::Crop(args) => run_crop(args),
         Commands::Album(args) => run_album(args),

@@ -66,6 +66,19 @@ pub enum Commands {
     GpuCheck,
 }
 
+impl Commands {
+    /// Whether this invocation wants `info`-level diagnostic logging
+    /// (verbose flag or benchmark mode) when RUST_LOG isn't set.
+    pub fn wants_info_logging(&self) -> bool {
+        match self {
+            Commands::Crop(a) => a.scan.verbose || a.benchmark,
+            Commands::Album(a) => a.scan.verbose,
+            Commands::GeneratePreviews(a) => a.verbose,
+            Commands::GpuCheck => false,
+        }
+    }
+}
+
 /// Arguments shared by all subcommands: input paths, recursion, filters,
 /// sorting and verbosity.
 #[derive(Args, Debug, Clone)]

@@ -456,17 +456,15 @@ impl ImageCropperApp {
         self.image_load_failed = false;
 
         if let Some(preloaded) = self.loader.get_from_cache(&path) {
-            if self.benchmark {
-                println!(
-                    "[Benchmark] Cache HIT for {} (Total: {:?}, Read: {:?}, Decode: {:?}, Resize: {:?}, TextureGen: {:?})",
-                    path.display(),
-                    preloaded.load_duration,
-                    preloaded.read_duration,
-                    preloaded.decode_duration,
-                    preloaded.resize_duration,
-                    preloaded.texture_gen_duration
-                );
-            }
+            log::info!(
+                "cache HIT {} total={:?} read={:?} decode={:?} resize={:?} texgen={:?}",
+                path.display(),
+                preloaded.load_duration,
+                preloaded.read_duration,
+                preloaded.decode_duration,
+                preloaded.resize_duration,
+                preloaded.texture_gen_duration
+            );
             self.image_size = egui::Vec2::new(
                 preloaded.image.width() as f32,
                 preloaded.image.height() as f32,
@@ -498,12 +496,7 @@ impl ImageCropperApp {
                 }
             }
 
-            if self.benchmark {
-                println!(
-                    "[Benchmark] Texture upload took {:?}",
-                    texture_start.elapsed()
-                );
-            }
+            log::info!("texture upload took {:?}", texture_start.elapsed());
 
             self.image = Some(preloaded.image);
             self.status = format!(
@@ -514,9 +507,7 @@ impl ImageCropperApp {
             );
             self.loader.loading_active = false;
         } else {
-            if self.benchmark {
-                println!("[Benchmark] Cache MISS for {}", path.display());
-            }
+            log::info!("cache MISS {}", path.display());
             // Not in cache, start loading if not already
             self.image = None;
             self.texture = None;
@@ -546,9 +537,7 @@ impl ImageCropperApp {
             }
         }
 
-        if self.benchmark {
-            println!("[Benchmark] load_current_image took {:?}", start.elapsed());
-        }
+        log::debug!("load_current_image took {:?}", start.elapsed());
         Ok(())
     }
 
@@ -695,9 +684,7 @@ impl ImageCropperApp {
         if let Err(err) = self.load_current_image(ctx, render_state) {
             self.status = format!("{err:#}");
         }
-        if self.benchmark {
-            println!("[Benchmark] advance took {:?}", start.elapsed());
-        }
+        log::debug!("advance took {:?}", start.elapsed());
     }
 
     fn go_back(&mut self, ctx: &egui::Context, render_state: Option<&RenderState>) {
@@ -715,9 +702,7 @@ impl ImageCropperApp {
             };
 
             if entry.path == self.files[prev_index] {
-                if self.benchmark {
-                    println!("[Benchmark] History HIT for {}", entry.path.display());
-                }
+                log::info!("history HIT {}", entry.path.display());
                 self.current_index = prev_index;
                 self.image_load_failed = false;
                 self.current_file_size = Some(entry.file_size);
@@ -968,9 +953,7 @@ impl ImageCropperApp {
             self.image = Some(new_image);
             self.canvas.clear(); // Clear selections as they are now invalid
 
-            if self.benchmark {
-                println!("[Benchmark] Rotation took {:?}", start.elapsed());
-            }
+            log::info!("rotation took {:?}", start.elapsed());
         }
     }
 
@@ -1038,6 +1021,11 @@ impl ImageCropperApp {
         };
 
         self.preview_from_full = from_full;
+        log::debug!(
+            "preview generated from {} ({} selections)",
+            if from_full { "full-res" } else { "thumbnail" },
+            bounds.len()
+        );
         let color_image = to_color_image(&final_image);
         self.preview_texture =
             Some(ctx.load_texture("preview-texture", color_image, egui::TextureOptions::LINEAR));
@@ -1067,12 +1055,13 @@ impl App for ImageCropperApp {
         let now = std::time::Instant::now();
         if let Some(last) = self.last_frame {
             let gap = now - last;
-            if gap > std::time::Duration::from_millis(500) && self.verbose {
-                println!(
-                    "[frame] stall {:?} (idx={}, full={})",
+            if gap > std::time::Duration::from_millis(500) {
+                log::warn!(
+                    "ui frame stall {:?} (idx={}, full={}, pending_saves={})",
                     gap,
                     self.current_index,
-                    self.current_full.is_some()
+                    self.current_full.is_some(),
+                    self.saver.pending_saves.len()
                 );
             }
         }
@@ -1283,11 +1272,13 @@ impl App for ImageCropperApp {
                                 pct
                             );
                             // Update UI status and also print to stdout so CLI users see it
+                            log::info!("{}", msg);
                             println!("{}", msg);
                             self.status = msg;
                         } else {
                             // No size info available — fall back to a generic saved message
                             let msg = format!("Saved {}", path.display());
+                            log::info!("{}", msg);
                             println!("{}", msg);
                             self.status = msg;
                         }
@@ -1334,7 +1325,8 @@ impl App for ImageCropperApp {
         {
             if let Some(path) = self.current_path() {
                 if self.verbose {
-                    println!("Skipping unloadable {}", path.display());
+                    log::info!("skipping unloadable {}", path.display());
+                println!("Skipping unloadable {}", path.display());
                 }
                 self.image_load_failed = false;
                 self.advance_inner(ctx, render_state, true);
