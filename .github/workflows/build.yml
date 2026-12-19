@@ -28,10 +28,15 @@ jobs:
             target: x86_64-unknown-linux-gnu
             binary_path: target/x86_64-unknown-linux-gnu/release/imagecropper
             archive_name: imagecropper-linux-x86_64.tar.gz
+            cargo_flags: ""
           - label: windows-x86_64
             target: x86_64-pc-windows-gnu
             binary_path: target/x86_64-pc-windows-gnu/release/imagecropper.exe
             archive_name: imagecropper-windows-x86_64.zip
+            # dav1d-sys has no meson cross-file support, so AVIF *decode*
+            # is unavailable for the windows-gnu cross build; AVIF encode
+            # (pure-Rust ravif) stays enabled.
+            cargo_flags: "--no-default-features"
 
     steps:
       - name: Check out repository
@@ -67,7 +72,7 @@ jobs:
       - name: Build release binary
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
-        run: cargo build --release --locked --target "${{ matrix.target }}"
+        run: cargo build --release --locked --target "${{ matrix.target }}" ${{ matrix.cargo_flags }}
 
       - name: Package Linux binary
         if: matrix.target == 'x86_64-unknown-linux-gnu'
