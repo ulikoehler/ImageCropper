@@ -57,6 +57,9 @@ pub struct AppOptions {
     /// Fast-load window size: how many upcoming images keep a cached
     /// screen-sized copy.
     pub preload: usize,
+    /// Automatically advance past images that fail to decode. When false
+    /// the error state stays on screen until the user moves on.
+    pub skip_unloadable: bool,
 }
 
 pub struct ImageCropperApp {
@@ -69,6 +72,8 @@ pub struct ImageCropperApp {
     /// Fast-load window: how many upcoming images must keep a cached
     /// screen-sized copy (see `--preload`).
     pub preload: usize,
+    /// Auto-advance past images whose decode fails (see `--no-skip-unloadable`).
+    pub skip_unloadable: bool,
     pub image: Option<DynamicImage>,
     pub texture: Option<(egui::TextureId, wgpu::Texture)>,
     pub preview_texture: Option<egui::TextureHandle>,
@@ -180,6 +185,7 @@ impl ImageCropperApp {
             quality: options.quality,
             resave: options.resave,
             preload: options.preload,
+            skip_unloadable: options.skip_unloadable,
             verbose: options.verbose,
             benchmark: options.benchmark,
             format: options.format,
@@ -1210,6 +1216,27 @@ impl App for ImageCropperApp {
                         self.files.len()
                     );
                 }
+            }
+        }
+
+        // Auto-skip unloadable images: once the failure is known, move on
+        // immediately instead of parking on the error screen. At most one
+        // image per frame — a run of already-failed entries (preloads
+        // record failures early) advances once per frame, so the UI stays
+        // responsive even over a directory of thousands of bad files.
+        // `skip_resave` mirrors the manual skip key: there is no decoded
+        // image to resave anyway.
+        if self.skip_unloadable
+            && self.image_load_failed
+            && !self.is_exiting
+            && !self.list_completed
+        {
+            if let Some(path) = self.current_path() {
+                if self.verbose {
+                    println!("Skipping unloadable {}", path.display());
+                }
+                self.image_load_failed = false;
+                self.advance_inner(ctx, render_state, true);
             }
         }
 

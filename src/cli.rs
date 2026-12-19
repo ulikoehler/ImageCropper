@@ -238,6 +238,11 @@ pub struct CropArgs {
     #[arg(long, default_value_t = false)]
     pub benchmark: bool,
 
+    /// Keep unloadable images on screen instead of automatically
+    /// advancing past them (default: skip them)
+    #[arg(long = "no-skip-unloadable", default_value_t = false)]
+    pub no_skip_unloadable: bool,
+
     #[command(flatten)]
     pub headless: HeadlessArgs,
 }
@@ -265,6 +270,11 @@ pub struct AlbumArgs {
     /// `rubber-band` selects every tile the drag rectangle intersects.
     #[arg(long = "mouse-select-mode", value_enum, default_value_t = MouseSelectMode::Sequence)]
     pub mouse_select: MouseSelectMode,
+
+    /// Keep unloadable images on screen instead of automatically
+    /// advancing past them when cropping from the album (default: skip)
+    #[arg(long = "no-skip-unloadable", default_value_t = false)]
+    pub no_skip_unloadable: bool,
 
     #[command(flatten)]
     pub headless: HeadlessArgs,
