@@ -1165,6 +1165,16 @@ impl App for ImageCropperApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
+        struct UiTimer(std::time::Instant);
+        impl Drop for UiTimer {
+            fn drop(&mut self) {
+                let dur = self.0.elapsed();
+                if dur > std::time::Duration::from_millis(200) {
+                    log::warn!("ui() body itself took {:?} — stall is INSIDE ui thread work", dur);
+                }
+            }
+        }
+        let _ui_timer = UiTimer(std::time::Instant::now());
         let ctx = &ui.ctx().clone();
         let render_state = frame.wgpu_render_state();
         let close_requested = ctx.input(|i| i.viewport().close_requested());
