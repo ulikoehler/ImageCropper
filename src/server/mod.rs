@@ -1563,7 +1563,7 @@ pub(crate) fn ws_authed(state: &ServerState, query: &std::collections::HashMap<S
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/", get(http::index))
-        .route("/app.js", get(http::app_js))
+        .route("/{*path}", get(http::asset))
         .route("/favicon.ico", get(http::favicon))
         .route("/healthz", get(http::healthz))
         .route("/debugz", get(http::debugz))

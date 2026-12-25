@@ -177,9 +177,22 @@ async fn e2e_healthz_and_static() {
     let resp = reqwest_get(&format!("http://{addr}/healthz")).await;
     assert!(resp.contains("ok 1"), "{resp}");
     let page = reqwest_get(&format!("http://{addr}/")).await;
-    assert!(page.contains("/app.js"));
-    let js = reqwest_get(&format!("http://{addr}/app.js")).await;
-    assert!(js.contains("WebSocket"));
+    // Without node/npm, build.rs embeds a "not built" stub page instead.
+    if page.contains("Web UI not built") {
+        return;
+    }
+    // The client is a Vite build: index.html references a hashed bundle under
+    // /assets/ — extract its URL and fetch it.
+    let asset = page
+        .split("src=\"/assets/")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(|name| format!("/assets/{name}"))
+        .unwrap_or_else(|| panic!("no /assets/ script in index.html: {page}"));
+    let js = reqwest_get(&format!("http://{addr}{asset}")).await;
+    assert!(js.contains("WebSocket"), "{js}");
+    // Hashed assets are immutable; index.html itself must not be.
+    assert!(page.contains("<canvas"), "{page}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

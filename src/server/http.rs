@@ -1,32 +1,80 @@
 //! Embedded client assets — HTTP only ever serves these.
 
 use axum::{
-    extract::{Query, State},
-    http::{header, StatusCode},
+    extract::{Path, Query, State},
+    http::{header, HeaderName, StatusCode},
     response::IntoResponse,
 };
+use include_dir::{include_dir, Dir};
 use std::{collections::HashMap, sync::Arc};
 
 use super::{ws_authed, ServerState};
 
-const INDEX_HTML: &str = include_str!("assets/index.html");
-const APP_JS: &str = include_str!("assets/app.js");
+// Vite build output (web/dist) embedded at compile time. build.rs keeps
+// it fresh (running `npm run build` when sources change) and writes a
+// stub index.html when node/npm isn't available.
+static DIST: Dir<'_> = include_dir!("web/dist");
 
-pub async fn index() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        INDEX_HTML,
-    )
+// Recompile this module whenever the embedded tree changes —
+// include_dir doesn't reliably retrack added/removed files on its own.
+const _: &str = env!("IC_DIST_FP");
+
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "json" | "map" | "webmanifest" => "application/json",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
-pub async fn app_js() -> impl IntoResponse {
-    (
+fn asset_response(
+    path: &str,
+    no_cache: bool,
+) -> Result<([(HeaderName, &'static str); 3], &'static [u8]), StatusCode> {
+    // Hashed asset filenames are immutable; index.html must always be
+    // revalidated so a rebuilt bundle is picked up on reload.
+    let cache = if no_cache {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
+    let Some(file) = DIST.get_file(path) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok((
         [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, content_type(path)),
+            (header::CACHE_CONTROL, cache),
+            (
+                HeaderName::from_static("x-content-type-options"),
+                "nosniff",
+            ),
         ],
-        APP_JS,
-    )
+        file.contents(),
+    ))
+}
+
+pub async fn index() -> impl IntoResponse {
+    asset_response("index.html", true)
+}
+
+/// Catch-all for the embedded dist tree (index.html, assets/*, …).
+/// Static routes (/data, /bulk, …) take precedence over the wildcard.
+pub async fn asset(Path(path): Path<String>) -> impl IntoResponse {
+    asset_response(&path, path == "index.html")
 }
 
 pub async fn healthz(State(state): State<Arc<ServerState>>) -> impl IntoResponse {

@@ -54,6 +54,24 @@ systemd-run --user --scope --quiet -p MemoryMax=6G --unit ic-build --collect \
   makes the saver re-read/decode `original_path` itself (decode runs
   BEFORE `backup_original` moves the file). Preview crops the thumb
   first, upgrades to full-res when it lands (spinner while pending).
+- Web UI (`web/`): Vite + TypeScript, no framework — Canvas2D rendering,
+  same WS protocol as the old `app.js`. `web/dist` is embedded into the
+  binary via `include_dir!`; `build.rs` auto-runs `npm run build` when
+  sources are newer than `dist/index.html`, and embeds a stub "not built"
+  page when node/npm is missing (so `cargo build`/`cargo test` still work
+  on npm-less machines). `IC_DIST_FP` fingerprints the dist tree so cargo
+  recompiles the embed on every bundle change.
+  - Typecheck: `cd web && npx tsc --noEmit`; build: `npx vite build`.
+  - Dev loop: run the backend (`imagecropper album --serve=127.0.0.1:8790`
+    or `crop --serve=…`), then `cd web && npm run dev` — vite on :5173
+    proxies `/data`, `/bulk`, `/orig`, `/healthz`, `/debugz` to
+    `IC_BACKEND` (default `http://127.0.0.1:8790`).
+  - `web/src/main.ts` re-publishes all mutable state on `window` (live
+    getter+setter pairs) plus every function/constant the e2e specs and
+    debugging touch — the Playwright specs `page.evaluate()` bare globals
+    (`view`, `items`, `focus = i`, `tileH = 600`, `onData` wrapping, …).
+    Keep that surface in sync when renaming state; WS dispatch goes
+    through `window.onData`/`window.onBulk` so specs can wrap them.
 - Playwright E2E: `cd e2e && npx playwright test` (chromium already installed
   under `~/.cache/ms-playwright`; the config launches `imagecropper album
   --serve=127.0.0.1:8790 -G -m e2e/.move-target e2e/.fixtures` itself and
