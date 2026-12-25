@@ -43,14 +43,23 @@ fn deleter_trashes_bulk_and_purges_previews() {
         }
         let trash = root.join(TRASH_DIR);
         assert_eq!(std::fs::read_dir(&trash).unwrap().count(), paths.len());
-        let remaining: Vec<_> = std::fs::read_dir(previews_dir_for(&paths[0]))
-            .unwrap()
-            .flatten()
-            .collect();
-        assert!(
-            remaining.is_empty(),
-            "batched cleanup must purge every preview"
-        );
+        // Preview purging runs on a background thread once the queue
+        // drains (deleter.rs) — wait for it like the deletions above.
+        let previews = previews_dir_for(&paths[0]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let remaining: Vec<_> = std::fs::read_dir(&previews)
+                .map(|rd| rd.flatten().collect())
+                .unwrap_or_default();
+            if remaining.is_empty() || Instant::now() >= deadline {
+                assert!(
+                    remaining.is_empty(),
+                    "batched cleanup must purge every preview"
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     });
 }
 

@@ -193,7 +193,7 @@ fn marked_for_deletion_stays_out_of_rebuilds_and_upserts() {
         None,
         false,
     );
-    let mut rx = state.events.subscribe();
+    let rx = state.events.subscribe();
 
     // Dispatch a delete and eagerly tombstone it, as the /data handler does.
     let sig = imagecropper::fs_utils::previews::preview_sig_u64(&path_a).unwrap();

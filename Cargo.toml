@@ -2,7 +2,6 @@
 name = "imagecropper"
 version = "1.0.0"
 edition = "2021"
-homepage = "https://github.com/ulikoehler/ImageCropper"
 repository = "https://github.com/ulikoehler/ImageCropper"
 description = "Batch interactive image cropper with multicrop support"
 license = "Apache-2.0"
