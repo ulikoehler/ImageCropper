@@ -196,20 +196,30 @@ fn produce_full(
             // Restart-marker JPEGs: GPU decode + resize in one session —
             // the full-res image never reaches the host. A session whose
             // resample buffers exceed the device limits falls back to CPU.
-            let (img, engine) = match crate::gpujpeg::open(&bytes)
-                .and_then(|s| s.resize_image(FULL_MAX_DIM, FULL_MAX_DIM))
-            {
-                Some(img) => (img, "gpu"),
+            // The head reports the *decoded* (pre-resize) dims — the crop
+            // client needs the natural coordinate space, not the transport
+            // bitmap's.
+            let (img, dw, dh, engine) = match crate::gpujpeg::open(&bytes).and_then(|s| {
+                let dims = (s.width, s.height);
+                s.resize_image(FULL_MAX_DIM, FULL_MAX_DIM)
+                    .map(|img| (img, dims))
+            }) {
+                Some((img, (dw, dh))) => (img, dw, dh, "gpu"),
                 None => {
                     let img = decode_image_bytes(path, &bytes)
                         .map_err(|e| PreviewFail::decode(0, e))?;
-                    (resize_to_fit(img, FULL_MAX_DIM, FULL_MAX_DIM), "cpu")
+                    let (w, h) = (img.width(), img.height());
+                    (
+                        resize_to_fit(img, FULL_MAX_DIM, FULL_MAX_DIM),
+                        w,
+                        h,
+                        "cpu",
+                    )
                 }
             };
             if crate::fs_utils::verbose() {
                 eprintln!("full preview [{engine}]: {}", path.display());
             }
-            let (w, h) = (img.width(), img.height());
             let mut out = Vec::new();
             let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
                 std::io::BufWriter::new(std::io::Cursor::new(&mut out)),
@@ -218,7 +228,7 @@ fn produce_full(
             img.to_rgb8()
                 .write_with_encoder(encoder)
                 .map_err(|_| PreviewFail::encode(0))?;
-            Ok((out, w, h))
+            Ok((out, dw, dh))
         }
     }
 }

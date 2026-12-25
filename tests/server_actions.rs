@@ -158,7 +158,7 @@ fn crop_action_queues_save() {
         )
         .unwrap();
         // Wait for the async save: original moves to .imagecropper-originals,
-        // cropped output lands at the same path.
+        // cropped output lands at the target-format path (a.jpg).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let done = saver.check_completions();
@@ -169,8 +169,10 @@ fn crop_action_queues_save() {
             assert!(std::time::Instant::now() < deadline, "save timed out");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(img.exists(), "cropped output written to same path");
-        let out = image::load_from_memory(&std::fs::read(&img).unwrap()).unwrap();
+        assert!(!img.exists(), "source moved to .imagecropper-originals");
+        let out_path = root.join("a.jpg");
+        assert!(out_path.exists(), "cropped output written at a.jpg");
+        let out = image::load_from_memory(&std::fs::read(&out_path).unwrap()).unwrap();
         assert_eq!((out.width(), out.height()), (50, 40), "cropped dimensions");
     });
 }

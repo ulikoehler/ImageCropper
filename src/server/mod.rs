@@ -42,6 +42,40 @@ pub enum ServerEvent {
     Json(String),
 }
 
+/// Crop-session options the manifest advertises to web clients — mirrors
+/// the native crop app's `AppOptions` subset that affects UI behavior.
+#[derive(Debug, Clone, Copy)]
+pub struct CropOpts {
+    pub quality: u8,
+    pub format: crate::image_utils::OutputFormat,
+    pub resave: bool,
+    pub skip_unloadable: bool,
+    /// `--force-delete`: status text distinguishes unlink from trash move.
+    pub force_delete: bool,
+}
+
+impl Default for CropOpts {
+    fn default() -> Self {
+        Self {
+            quality: 70,
+            format: crate::image_utils::OutputFormat::Avif,
+            resave: false,
+            skip_unloadable: true,
+            force_delete: false,
+        }
+    }
+}
+
+impl CropOpts {
+    fn apply_to(&self, m: &mut Manifest) {
+        m.quality = self.quality;
+        m.format = self.format;
+        m.resave = self.resave;
+        m.skip_unloadable = self.skip_unloadable;
+        m.force_delete = self.force_delete;
+    }
+}
+
 pub struct ServerState {
     pub manifest: Arc<RwLock<Manifest>>,
     /// Scan roots (also embedded in the manifest for clients).
@@ -51,6 +85,8 @@ pub struct ServerState {
     pub events: broadcast::Sender<ServerEvent>,
     pub mode: ServeMode,
     pub mouse_select: crate::cli::MouseSelectMode,
+    /// Crop options re-applied to every rebuilt manifest.
+    crop: CropOpts,
     pub token: Option<String>,
     pub initial_credit: u64,
     /// Bumped on every resync broadcast — per-client push queues reset on it
@@ -136,7 +172,37 @@ impl ServerState {
         move_dir: Option<PathBuf>,
         force_delete: bool,
     ) -> Arc<Self> {
-        let manifest = Manifest::build(&files, &roots, mode, mouse_select, 1);
+        Self::new_with_crop(
+            files,
+            roots,
+            mode,
+            mouse_select,
+            parallel,
+            token,
+            push_credit_kb,
+            move_dir,
+            force_delete,
+            CropOpts::default(),
+        )
+    }
+
+    /// [`Self::new`] plus the crop-session options advertised in the
+    /// manifest (`--quality`/`--format`/`--resave`/skip-unloadable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_crop(
+        files: Vec<PathBuf>,
+        roots: Vec<PathBuf>,
+        mode: ServeMode,
+        mouse_select: crate::cli::MouseSelectMode,
+        parallel: usize,
+        token: Option<String>,
+        push_credit_kb: u32,
+        move_dir: Option<PathBuf>,
+        force_delete: bool,
+        crop: CropOpts,
+    ) -> Arc<Self> {
+        let mut manifest = Manifest::build(&files, &roots, mode, mouse_select, 1);
+        crop.apply_to(&mut manifest);
         // One gate for the whole server: preview production marks live
         // client requests on it, deletes/crops/preload yield to them.
         let io_gate = IoGate::new();
@@ -173,6 +239,7 @@ impl ServerState {
             events,
             mode,
             mouse_select,
+            crop,
             token,
             initial_credit: push_credit_kb as u64 * 1024,
             resync_seq: std::sync::atomic::AtomicU64::new(0),
@@ -528,6 +595,73 @@ impl ServerState {
         }
     }
 
+    /// A crop/resave output landed at `new` for the item that lived at
+    /// `old`: rewrite that item in place (same id, same slot) so the
+    /// position — and every client's cursor — is preserved, matching the
+    /// native UI's `files[current] = output_path`. Falls back to a plain
+    /// upsert when `old` is no longer a live item.
+    pub fn replace_path(&self, old: &Path, new: &Path) {
+        // The source moved into `.imagecropper-originals` — keep stale
+        // directory listings from resurrecting it. When the output keeps
+        // the source's name (same-extension crop/resave) the path is
+        // still live: marking it gone would filter it from rescans.
+        if old != new {
+            self.note_gone(old);
+        }
+        // Sniff outside the manifest lock (stat + header read).
+        let (path, w, h, bytes, sig) = self.sniff_file(new.to_path_buf(), None);
+        enum Out {
+            Replaced(Option<String>),
+            Append,
+        }
+        let out = {
+            let mut m = self.manifest.write().unwrap();
+            match m.positions.get(old).copied() {
+                Some(id) if m.path_of(id).as_deref() == Some(old) => {
+                    let item = &mut m.items[id as usize];
+                    item.name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    item.w = w;
+                    item.h = h;
+                    item.bytes = bytes;
+                    item.sig = sig;
+                    item.removed = false;
+                    m.version += 1;
+                    m.rebuild_positions();
+                    let item = m.items[id as usize].clone();
+                    let json = serde_json::to_string(&serde_json::json!({
+                        "ev": "manifest-patch",
+                        "patch": {
+                            "version": m.version,
+                            "upsert": [item],
+                            "remove": [],
+                            "dirs_added": [],
+                        },
+                    }))
+                    .ok();
+                    Out::Replaced(json)
+                }
+                _ => Out::Append,
+            }
+        };
+        match out {
+            Out::Replaced(json) => {
+                if let Some(json) = json {
+                    let _ = self.events.send(ServerEvent::Json(json));
+                }
+                self.previews.request(path.clone());
+                self.previews.note_dims(&path, (w, h));
+                self.previews.note_sig(&path, sig);
+                self.pins_changed();
+            }
+            Out::Append => {
+                self.upsert_files(vec![(path, None)]);
+            }
+        }
+    }
+
     /// Undo a tombstone after a failed delete/move — the file is still on
     /// disk, so the item goes live again (broadcast as an `upsert` patch).
     /// Falls back to [`Self::upsert_files`] when a rescan already compacted
@@ -866,10 +1000,12 @@ impl ServerState {
                         }
                         (true, ActionKind::Crop | ActionKind::Resave) => {
                             if let Some(new_path) = &done.new_path {
-                                if new_path != &done.src {
-                                    state.remove_path(&done.src);
-                                }
-                                state.upsert_files(vec![(new_path.clone(), None)]);
+                                // The output replaces the source *in place* —
+                                // same manifest slot, like the native crop
+                                // UI rewriting `files[current]`. Tombstoning
+                                // + appending would park every cropped image
+                                // at the end of the list.
+                                state.replace_path(&done.src, new_path);
                             }
                         }
                         (false, _) => {
@@ -1185,8 +1321,9 @@ impl ServerState {
                     && !self.previews.permanent_failure(p)
             })
             .collect();
-        let fresh =
+        let mut fresh =
             Manifest::build_with(&files, roots, self.mode, self.mouse_select, version, sniff);
+        self.crop.apply_to(&mut fresh);
         *self.manifest.write().unwrap() = fresh;
         // The album order/contents changed — re-pin the top of it.
         self.pins_changed();
@@ -1396,11 +1533,9 @@ pub fn spawn_scan_feeder(state: &Arc<ServerState>, stream: crate::cli::ScanStrea
         if crate::fs_utils::verbose() {
             eprintln!("scan: {} items indexed", state.item_count());
         }
-        // Let clients distinguish "still scanning" from "done, found
-        // nothing" — the manifest resync alone can't express that.
-        let _ = state.events.send(ServerEvent::Json(format!(
-            "{{\"ev\":\"scan-end\",\"count\":{found}}}"
-        )));
+        // Flag first, broadcast second: a /data client that subscribes in
+        // between replays the event itself (ws_data.rs) — either way it
+        // sees scan-end exactly once or twice, never zero times.
         state
             .dbg
             .scan_found
@@ -1409,6 +1544,11 @@ pub fn spawn_scan_feeder(state: &Arc<ServerState>, stream: crate::cli::ScanStrea
             .dbg
             .scan_done
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Let clients distinguish "still scanning" from "done, found
+        // nothing" — the manifest resync alone can't express that.
+        let _ = state.events.send(ServerEvent::Json(format!(
+            "{{\"ev\":\"scan-end\",\"count\":{found}}}"
+        )));
     });
 }
 

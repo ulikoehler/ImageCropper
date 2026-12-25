@@ -126,6 +126,26 @@ async fn handle(socket: WebSocket, state: Arc<ServerState>) {
         })
     };
 
+    // scan-end is a one-shot broadcast — a client connecting after the
+    // initial scan finished would otherwise never learn it (crop mode
+    // gates "All images processed" on it). The flag is stored before the
+    // broadcast, so checking it here replays the event for late joiners;
+    // catching both the replay and the real event is harmless — clients
+    // treat scan-end idempotently.
+    if state.dbg.scan_done.load(std::sync::atomic::Ordering::Relaxed) {
+        let count = state
+            .dbg
+            .scan_found
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let _ = ev_tx
+            .send(Frame::new(
+                EV_EVENT,
+                0,
+                format!("{{\"ev\":\"scan-end\",\"count\":{count}}}").into_bytes(),
+            ))
+            .await;
+    }
+
     let queue = Arc::new(Mutex::new(PushQueue::new(
         state.manifest.read().unwrap().items.len(),
         state.initial_credit,

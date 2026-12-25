@@ -75,6 +75,11 @@ fn manifest_patch_upsert_and_remove() {
         dirs: vec!["/d".into()],
         roots: vec![],
         mouse_select: imagecropper::cli::MouseSelectMode::Sequence,
+        quality: 70,
+        format: imagecropper::image_utils::OutputFormat::Avif,
+        resave: false,
+        skip_unloadable: true,
+        force_delete: false,
         items: vec![mk(0, "a"), mk(1, "b"), mk(2, "c")],
         positions: Default::default(),
     };

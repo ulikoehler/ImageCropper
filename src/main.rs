@@ -106,6 +106,7 @@ fn run_crop(args: CropArgs) -> Result<()> {
         imagecropper::gpujpeg::disable();
     }
     if let Some(addr) = args.headless.serve {
+        let force_delete = args.scan.force_delete;
         return serve(
             args.scan,
             addr,
@@ -113,12 +114,20 @@ fn run_crop(args: CropArgs) -> Result<()> {
             ServeMode::Crop,
             imagecropper::cli::MouseSelectMode::Sequence,
             None,
+            imagecropper::server::CropOpts {
+                quality: args.quality,
+                format: args.format,
+                resave: args.resave,
+                skip_unloadable: !args.no_skip_unloadable,
+                force_delete,
+            },
         );
     }
     let scan = spawn_scan_stream(&args.scan)?;
     if args.headless.no_gui {
         return headless_crop(&args, scan);
     }
+
     let options = AppOptions {
         dry_run: args.scan.dry_run,
         quality: args.quality,
@@ -160,6 +169,7 @@ fn run_album(args: AlbumArgs) -> Result<()> {
     }
     let move_dir = imagecropper::cli::resolve_move_dir(&args.move_dir)?;
     if let Some(addr) = args.headless.serve {
+        let force_delete = args.scan.force_delete;
         return serve(
             args.scan,
             addr,
@@ -167,6 +177,15 @@ fn run_album(args: AlbumArgs) -> Result<()> {
             ServeMode::Album,
             args.mouse_select,
             move_dir,
+            imagecropper::server::CropOpts {
+                quality: args.quality,
+                format: args.format,
+                // The album's embedded crop session never resaves on
+                // advance — same as `AlbumOptions.crop.resave = false`.
+                resave: false,
+                skip_unloadable: !args.no_skip_unloadable,
+                force_delete,
+            },
         );
     }
     let scan = spawn_scan_stream(&args.scan)?;
@@ -221,6 +240,7 @@ fn serve(
     mode: ServeMode,
     mouse_select: imagecropper::cli::MouseSelectMode,
     move_dir: Option<PathBuf>,
+    crop: imagecropper::server::CropOpts,
 ) -> Result<()> {
     let stream = spawn_scan_stream(&scan)?;
     // -p/--password pins the secret outright; --auth=password requires it.
@@ -232,7 +252,7 @@ fn serve(
         }
         (None, imagecropper::cli::ServeAuth::None) => None,
     };
-    let state = ServerState::new(
+    let state = ServerState::new_with_crop(
         Vec::new(),
         scan.paths.clone(),
         mode,
@@ -242,6 +262,7 @@ fn serve(
         headless.push_credit_kb,
         move_dir,
         scan.force_delete,
+        crop,
     );
     // The server binds and prints its URL first; scan feeding and the FS
     // watcher (recursive registration can take a long time on remote

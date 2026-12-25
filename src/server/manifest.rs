@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cli::MouseSelectMode;
 use crate::fs_utils::previews::preview_sig_u64;
+use crate::image_utils::OutputFormat;
 
 /// u64 signatures cross into JS-land — serialize as strings to survive
 /// 2^53 precision limits, accept either form when reading back.
@@ -57,6 +58,18 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn default_crop_quality() -> u8 {
+    70
+}
+
+fn default_crop_format() -> OutputFormat {
+    OutputFormat::Avif
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u32,
@@ -69,6 +82,19 @@ pub struct Manifest {
     /// Drag-selection mode the UI applies (`sequence` default).
     #[serde(default)]
     pub mouse_select: MouseSelectMode,
+    /// Crop-session options surfaced to clients — the web crop UI mirrors
+    /// the native crop app's `AppOptions` (quality/format/resave/
+    /// skip_unloadable) plus the delete flavor used for status text.
+    #[serde(default = "default_crop_quality")]
+    pub quality: u8,
+    #[serde(default = "default_crop_format")]
+    pub format: OutputFormat,
+    #[serde(default)]
+    pub resave: bool,
+    #[serde(default = "default_true")]
+    pub skip_unloadable: bool,
+    #[serde(default)]
+    pub force_delete: bool,
     pub items: Vec<ManifestItem>,
     /// Server-side lookup: absolute path → item id. Not serialized.
     #[serde(skip)]
@@ -164,6 +190,11 @@ impl Manifest {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
             mouse_select,
+            quality: default_crop_quality(),
+            format: default_crop_format(),
+            resave: false,
+            skip_unloadable: true,
+            force_delete: false,
             items,
             positions,
         }

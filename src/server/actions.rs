@@ -41,7 +41,10 @@ pub enum Action {
         #[serde(deserialize_with = "super::manifest::sig_from_any")]
         sig: u64,
     },
-    /// Crop rects are image-space [x, y, w, h] in natural coordinates.
+    /// Crop rects are image-space [x, y, w, h] in the *decoded*
+    /// (EXIF-oriented) image's natural coordinates, before `rotate` is
+    /// applied. Clients displaying a downscaled bitmap scale their
+    /// selection space up to these dims.
     Crop {
         id: u32,
         #[serde(deserialize_with = "super::manifest::sig_from_any")]
@@ -179,14 +182,19 @@ pub fn execute(
             ..
         } => {
             verify_sig(path, *sig)?;
+            let bytes = std::fs::read(path)?;
+            let image = crate::image_utils::decode_image_bytes(path, &bytes)
+                .map_err(|e| anyhow!("decode failed: {e}"))?;
             // The saver re-decodes at full resolution and applies rotation
             // before cropping, but this API takes crop coordinates in the
             // original unrotated image (crop-then-rotate). Transform them
             // into post-rotation space with exact integer math and pass the
             // post-rotation dimensions as the "thumbnail" size, making the
-            // saver's scale factor exactly 1.
-            let (w, h) = image::image_dimensions(path)?;
-            let (w, h) = (w, h);
+            // saver's scale factor exactly 1. Dimensions come from the
+            // decoded image — `image::image_dimensions` reads the raw
+            // header, which disagrees with the decoded pixels whenever EXIF
+            // orientation swaps the axes.
+            let (w, h) = (image.width(), image.height());
             let quarters = match rotate {
                 RotateOp::None => 0u8,
                 RotateOp::Cw90 => 1,
@@ -205,12 +213,12 @@ pub fn execute(
                 selections.push(t);
             }
             let (tw, th) = if quarters % 2 == 1 { (h, w) } else { (w, h) };
-            let bytes = std::fs::read(path)?;
-            let image = crate::image_utils::decode_image_bytes(path, &bytes)
-                .map_err(|e| anyhow!("decode failed: {e}"))?;
             let est = image.width() as u64 * image.height() as u64 * 4;
             saver.queue_save(SaveRequest {
-                path: path.to_path_buf(),
+                // Same convention as Resave: the output takes the target
+                // format's extension; the original is archived under
+                // `.imagecropper-originals` by the saver.
+                path: path.with_extension(format.extension()),
                 original_path: path.to_path_buf(),
                 quality: *quality,
                 format: *format,
@@ -545,7 +553,9 @@ impl ActionQueue {
                         let kind = action.kind();
                         let id = action.id();
                         let out_path = match &action {
-                            Action::Crop { .. } => Some(path.clone()),
+                            Action::Crop { format, .. } => {
+                                Some(path.with_extension(format.extension()))
+                            }
                             Action::Resave { format, .. } => {
                                 Some(path.with_extension(format.extension()))
                             }
