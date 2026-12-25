@@ -1,17 +1,41 @@
-// GPU JPEG decode+resize regression: byte-exact hashes recorded from
-// the former C++/Vulkan implementation (AMD RADV). The pure-Rust wgpu
-// port must reproduce them bit-for-bit.
+// GPU JPEG decode+resize regression tests.
+//
+// Fixtures are vendored under tests/gpu_baseline/ — JPEGs generated ONCE
+// with cjpeg (libjpeg-turbo) from the synthetic PPM/PGM sources below.
+// Vendoring keeps the tests hermetic: the encoder version that produced
+// them no longer matters at test time, and no external tools are needed
+// to run the suite.
+//
+// `dec` is the libjpeg reference hash: `djpeg -pnm` output expanded to
+// RGBA (P6 → [r,g,b,255] per pixel; P5 gray → [g,g,g,255]) and fed to
+// the `hash()` below — the same byte layout `gpujpeg::decode_rgba`
+// returns. gpujpeg must reproduce libjpeg's pixels bit-for-bit.
+//
+// `rs` entries are gpujpeg's own `resize_rgb` output hashes — pure
+// regression goldens (the C++ reference implementation they were
+// originally recorded from is gone). Decode correctness is anchored by
+// `dec`; resize coverage locks the PIL-exact Lanczos resampler against
+// future changes.
+//
+// REGENERATION PROCEDURE (needs cjpeg+djpeg, i.e. libjpeg-turbo-progs):
+//  1. Write the case's source pixels with grad_ppm/photo_ppm/gray_pgm
+//     and encode with the cjpeg args noted per group below, e.g.
+//       cjpeg -restart 4 -quality 85 -outfile r4_420_photo.jpg in.ppm
+//  2. dec hash: `djpeg -pnm fixture.jpg` → parse the P5/P6 raster,
+//     expand to RGBA as described above → hash().
+//  3. rs hash: `gpujpeg::open(bytes)?.resize_rgb(w, h)` → hash().
 use imagecropper::gpujpeg;
-use std::process::{Command, Stdio};
+use std::hash::Hasher;
 
 fn hash(b: &[u8]) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hasher;
-    let mut h = DefaultHasher::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
     h.write(b);
     format!("{:016x}", h.finish())
 }
 
+// Synthetic fixture sources — kept for regeneration (step 1 above);
+// the tests themselves only read the vendored .jpg files.
+#[allow(dead_code)]
 fn grad_ppm(w: usize, h: usize) -> Vec<u8> {
     let mut v = format!("P6\n{w} {h}\n255\n").into_bytes();
     for y in 0..h {
@@ -25,6 +49,7 @@ fn grad_ppm(w: usize, h: usize) -> Vec<u8> {
     }
     v
 }
+#[allow(dead_code)]
 fn photo_ppm(w: usize, h: usize) -> Vec<u8> {
     let mut v = format!("P6\n{w} {h}\n255\n").into_bytes();
     for y in 0..h {
@@ -36,58 +61,61 @@ fn photo_ppm(w: usize, h: usize) -> Vec<u8> {
     }
     v
 }
-fn cjpeg(ppm: &[u8], args: &[&str]) -> Option<Vec<u8>> {
-    // file-arg invocation — piping >64KB through stdin deadlocks
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let f = std::env::temp_dir().join(format!(
-        "ic-base-{}-{}.ppm",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&f, ppm).unwrap();
-    let out = Command::new("cjpeg")
-        .args(args)
-        .arg("-outfile")
-        .arg("/dev/stdout")
-        .arg(&f)
-        .stdout(Stdio::piped())
-        .output()
-        .ok()?;
-    let _ = std::fs::remove_file(&f);
-    out.stdout.starts_with(&[0xFF, 0xD8]).then_some(out.stdout)
+#[allow(dead_code)]
+fn gray_pgm(w: usize, h: usize) -> Vec<u8> {
+    let mut v = format!("P5\n{w} {h}\n255\n").into_bytes();
+    for i in 0..w * h {
+        v.push((i * 7 % 256) as u8);
+    }
+    v
 }
 
 struct Case {
     name: &'static str,
-    ppm: Vec<u8>,
-    args: &'static [&'static str],
+    bytes: &'static [u8],
     dec: &'static str,
-    rs: &'static [(&'static str, u32, u32)], // (hash, max_w, max_h)
+    rs: &'static [(&'static str, u32, u32)],
 }
 
+fn run_cases(cases: &[Case]) {
+    for c in cases {
+        let (rgba, _, _) = gpujpeg::decode_rgba(c.bytes).expect("decode_rgba");
+        assert_eq!(hash(&rgba), c.dec, "{} decode hash", c.name);
+        let s = gpujpeg::open(c.bytes).expect("open");
+        for (want, mw, mh) in c.rs {
+            let (rgb, _, _) = s.resize_rgb(*mw, *mh).expect("resize_rgb");
+            assert_eq!(hash(&rgb), *want, "{} resize {mw}x{mh}", c.name);
+        }
+    }
+}
+
+/// Baseline (SOF0/1) fixtures with restart markers. cjpeg args:
+/// r4_420_photo: -restart 4 -quality 85 (photo_ppm 801x601)
+/// r8_444_grad:  -restart 8 -quality 95 -sample 1x1 (grad_ppm 640x480)
+/// r2_gray:      -restart 2 -quality 90 -grayscale (gray_pgm 300x200)
+/// r4_422:       -restart 4 -quality 75 -sample 2x1 (photo_ppm 511x399)
+/// r16_small:    -restart 16 -quality 50 (grad_ppm 96x80)
+/// r4_420_big:   -restart 4 -quality 88 (photo_ppm 1920x1080)
 #[test]
-fn baseline_hashes_match_cpp_impl() {
+fn baseline_hashes_match_libjpeg() {
     if !gpujpeg::available() {
         eprintln!("gpujpeg unavailable — skipping");
         return;
     }
-    let cases: Vec<Case> = vec![
+    run_cases(&[
         Case {
             name: "r4_420_photo",
-            ppm: photo_ppm(801, 601),
-            args: &["-restart", "4", "-quality", "85"],
-            dec: "f0df2c42f9fba34a",
+            bytes: include_bytes!("gpu_baseline/r4_420_photo.jpg"),
+            dec: "f79cdaf71d7e50d0",
             rs: &[
-                ("5458580698c45540", 512, 512),
-                ("cb97cb4ba90c1e4a", 1920, 1920),
-                ("da61252ddd0bb1ac", 100, 77),
+                ("e06dd65e27c33cfc", 512, 512),
+                ("ec44227df84f0852", 1920, 1920),
+                ("038b3bf8edd34cc0", 100, 77),
             ],
         },
         Case {
             name: "r8_444_grad",
-            ppm: grad_ppm(640, 480),
-            args: &["-restart", "8", "-quality", "95", "-sample", "1x1"],
+            bytes: include_bytes!("gpu_baseline/r8_444_grad.jpg"),
             dec: "7f24b0d45d7b3607",
             rs: &[
                 ("07ea15a696777fa9", 512, 512),
@@ -97,14 +125,7 @@ fn baseline_hashes_match_cpp_impl() {
         },
         Case {
             name: "r2_gray",
-            ppm: {
-                let mut g = format!("P5\n300 200\n255\n").into_bytes();
-                for i in 0..300 * 200 {
-                    g.push((i * 7 % 256) as u8);
-                }
-                g
-            },
-            args: &["-restart", "2", "-quality", "90", "-grayscale"],
+            bytes: include_bytes!("gpu_baseline/r2_gray.jpg"),
             dec: "c0157952a893d3bf",
             rs: &[
                 ("2742733a978aed92", 512, 512),
@@ -114,93 +135,64 @@ fn baseline_hashes_match_cpp_impl() {
         },
         Case {
             name: "r4_422",
-            ppm: photo_ppm(511, 399),
-            args: &["-restart", "4", "-quality", "75", "-sample", "2x1"],
-            dec: "a1d9de6225243ae2",
+            bytes: include_bytes!("gpu_baseline/r4_422.jpg"),
+            dec: "adff01e55687aa7a",
             rs: &[
-                ("2740ea54830c951a", 512, 512),
-                ("2740ea54830c951a", 1920, 1920),
-                ("22006323db383b08", 100, 77),
+                ("aff734f3cc5cd0c2", 512, 512),
+                ("aff734f3cc5cd0c2", 1920, 1920),
+                ("4e84cf6c5aef62ec", 100, 77),
             ],
         },
         Case {
             name: "r16_small",
-            ppm: grad_ppm(96, 80),
-            args: &["-restart", "16", "-quality", "50"],
-            dec: "340714819bfc3bbd",
+            bytes: include_bytes!("gpu_baseline/r16_small.jpg"),
+            dec: "cce9b18f0dc992c9",
             rs: &[
-                ("1998524833d3ce08", 512, 512),
-                ("1998524833d3ce08", 1920, 1920),
-                ("95809f2471da5990", 100, 77),
+                ("5dba26a3e11b3e8a", 512, 512),
+                ("5dba26a3e11b3e8a", 1920, 1920),
+                ("abc5e189e1f91bdf", 100, 77),
             ],
         },
         Case {
             name: "r4_420_big",
-            ppm: photo_ppm(1920, 1080),
-            args: &["-restart", "4", "-quality", "88"],
-            dec: "140e9d6f3cde8130",
+            bytes: include_bytes!("gpu_baseline/r4_420_big.jpg"),
+            dec: "d6f997a912688915",
             rs: &[
-                ("cfa37b8b49ffc8b6", 512, 512),
-                ("edcb986bd0f8595b", 1920, 1920),
-                ("c6117fcb4c7b7615", 100, 77),
+                ("2e28d9e79e2eb532", 512, 512),
+                ("16db9b1fdc1306d9", 1920, 1920),
+                ("f54c7548c07c6b1e", 100, 77),
             ],
         },
-    ];
-    let mut checked = 0;
-    for c in &cases {
-        let Some(jpg) = cjpeg(&c.ppm, c.args) else {
-            eprintln!("{}: cjpeg unavailable — skipping", c.name);
-            continue;
-        };
-        let (rgba, _, _) = gpujpeg::decode_rgba(&jpg).expect("decode_rgba");
-        assert_eq!(hash(&rgba), c.dec, "{} decode hash", c.name);
-        checked += 1;
-        let s = gpujpeg::open(&jpg).expect("open");
-        for (want, mw, mh) in c.rs {
-            let (rgb, _, _) = s.resize_rgb(*mw, *mh).expect("resize_rgb");
-            assert_eq!(hash(&rgb), *want, "{} resize {mw}x{mh}", c.name);
-            checked += 1;
-        }
-    }
-    assert!(checked > 0, "no cases ran (cjpeg missing?)");
+    ]);
 }
 
-/// Progressive (SOF2) versions of the baseline fixtures. Same source
-/// pixels + same encoder settings produce the same quantized
-/// coefficients, just packaged as multi-scan spectral-selection/
-/// successive-approximation scans — so the expected hashes are the
-/// SAME as the baseline cases above: a built-in cross-check that the
-/// progressive scan machinery reproduces identical pixels.
+/// Progressive (SOF2) fixtures — same sources and quantized coefficients
+/// as the baseline cases, packaged as multi-scan spectral-selection /
+/// successive-approximation scans, so `dec`/`rs` match the baseline
+/// counterparts: a built-in cross-check that the progressive scan
+/// machinery reproduces identical pixels. cjpeg args = baseline args plus
+/// -progressive (prog_444_grad uses -restart 2, prog_420_big -restart 8,
+/// prog_small -restart 2 — matching the original fixture set).
 #[test]
-fn progressive_hashes_match_cpp_impl() {
+fn progressive_hashes_match_libjpeg() {
     if !gpujpeg::available() {
         eprintln!("gpujpeg unavailable — skipping");
         return;
     }
-    let cases: Vec<Case> = vec![
+    let cases = [
         Case {
             name: "prog_420_photo",
-            ppm: photo_ppm(801, 601),
-            args: &["-progressive", "-restart", "4", "-quality", "85"],
-            dec: "f0df2c42f9fba34a",
+            bytes: include_bytes!("gpu_baseline/prog_420_photo.jpg"),
+            dec: "f79cdaf71d7e50d0",
             rs: &[
-                ("5458580698c45540", 512, 512),
-                ("cb97cb4ba90c1e4a", 1920, 1920),
-                ("da61252ddd0bb1ac", 100, 77),
+                ("e06dd65e27c33cfc", 512, 512),
+                ("ec44227df84f0852", 1920, 1920),
+                ("038b3bf8edd34cc0", 100, 77),
             ],
         },
         Case {
             name: "prog_444_grad",
-            ppm: grad_ppm(640, 480),
-            args: &[
-                "-progressive",
-                "-restart",
-                "2",
-                "-quality",
-                "95",
-                "-sample",
-                "1x1",
-            ],
+            bytes: include_bytes!("gpu_baseline/prog_444_grad.jpg"),
             dec: "7f24b0d45d7b3607",
             rs: &[
                 ("07ea15a696777fa9", 512, 512),
@@ -210,21 +202,7 @@ fn progressive_hashes_match_cpp_impl() {
         },
         Case {
             name: "prog_gray",
-            ppm: {
-                let mut g = format!("P5\n300 200\n255\n").into_bytes();
-                for i in 0..300 * 200 {
-                    g.push((i * 7 % 256) as u8);
-                }
-                g
-            },
-            args: &[
-                "-progressive",
-                "-restart",
-                "8",
-                "-quality",
-                "90",
-                "-grayscale",
-            ],
+            bytes: include_bytes!("gpu_baseline/prog_gray.jpg"),
             dec: "c0157952a893d3bf",
             rs: &[
                 ("2742733a978aed92", 512, 512),
@@ -234,99 +212,73 @@ fn progressive_hashes_match_cpp_impl() {
         },
         Case {
             name: "prog_422",
-            ppm: photo_ppm(511, 399),
-            args: &[
-                "-progressive",
-                "-restart",
-                "4",
-                "-quality",
-                "75",
-                "-sample",
-                "2x1",
-            ],
-            dec: "a1d9de6225243ae2",
+            bytes: include_bytes!("gpu_baseline/prog_422.jpg"),
+            dec: "adff01e55687aa7a",
             rs: &[
-                ("2740ea54830c951a", 512, 512),
-                ("2740ea54830c951a", 1920, 1920),
-                ("22006323db383b08", 100, 77),
+                ("aff734f3cc5cd0c2", 512, 512),
+                ("aff734f3cc5cd0c2", 1920, 1920),
+                ("4e84cf6c5aef62ec", 100, 77),
             ],
         },
         Case {
             name: "prog_small",
-            ppm: grad_ppm(96, 80),
-            args: &["-progressive", "-restart", "2", "-quality", "50"],
-            dec: "340714819bfc3bbd",
+            bytes: include_bytes!("gpu_baseline/prog_small.jpg"),
+            dec: "cce9b18f0dc992c9",
             rs: &[
-                ("1998524833d3ce08", 512, 512),
-                ("1998524833d3ce08", 1920, 1920),
-                ("95809f2471da5990", 100, 77),
+                ("5dba26a3e11b3e8a", 512, 512),
+                ("5dba26a3e11b3e8a", 1920, 1920),
+                ("abc5e189e1f91bdf", 100, 77),
             ],
         },
         Case {
             name: "prog_420_big",
-            ppm: photo_ppm(1920, 1080),
-            args: &["-progressive", "-restart", "8", "-quality", "88"],
-            dec: "140e9d6f3cde8130",
+            bytes: include_bytes!("gpu_baseline/prog_420_big.jpg"),
+            dec: "d6f997a912688915",
             rs: &[
-                ("cfa37b8b49ffc8b6", 512, 512),
-                ("edcb986bd0f8595b", 1920, 1920),
-                ("c6117fcb4c7b7615", 100, 77),
+                ("2e28d9e79e2eb532", 512, 512),
+                ("16db9b1fdc1306d9", 1920, 1920),
+                ("f54c7548c07c6b1e", 100, 77),
             ],
         },
     ];
-    let mut checked = 0;
     for c in &cases {
-        let Some(jpg) = cjpeg(&c.ppm, c.args) else {
-            eprintln!("{}: cjpeg unavailable — skipping", c.name);
-            continue;
-        };
-        // sanity: fixture really is progressive (SOF2)
         assert!(
-            jpg.windows(2).any(|w| w == [0xFF, 0xC2]),
+            c.bytes.windows(2).any(|w| w == [0xFF, 0xC2]),
             "{} not SOF2",
             c.name
         );
-        let (rgba, _, _) = gpujpeg::decode_rgba(&jpg).expect("decode_rgba");
-        assert_eq!(hash(&rgba), c.dec, "{} decode hash", c.name);
-        checked += 1;
-        let s = gpujpeg::open(&jpg).expect("open");
-        for (want, mw, mh) in c.rs {
-            let (rgb, _, _) = s.resize_rgb(*mw, *mh).expect("resize_rgb");
-            assert_eq!(hash(&rgb), *want, "{} resize {mw}x{mh}", c.name);
-            checked += 1;
-        }
     }
-    assert!(checked > 0, "no cases ran (cjpeg missing?)");
+    run_cases(&cases);
 }
 
 /// DRI=0 fixtures (no restart markers — the common real-world case).
 /// The survey pass splits each serial scan into virtual 256-MCU
 /// intervals with host-recorded decoder state; progressive DRI=0 files
 /// additionally exercise the deferred AC-refine survey (coef readback
-/// between submits). Same source + quality => same coefficients => the
-/// SAME expected hashes as the restart-marker cases.
+/// between submits). Same sources + quality => same coefficients =>
+/// same `dec`/`rs` as the restart-marker counterparts.
+/// cjpeg args: baseline args minus -restart; norst_prog*/norst_photo
+/// add -progressive where noted.
 #[test]
-fn dri0_hashes_match_cpp_impl() {
+fn dri0_hashes_match_libjpeg() {
     if !gpujpeg::available() {
         eprintln!("gpujpeg unavailable — skipping");
         return;
     }
-    let cases: Vec<Case> = vec![
+    let cases = [
         Case {
-            name: "norst_photo", // >256 MCUs => surveyed baseline scan
-            ppm: photo_ppm(801, 601),
-            args: &["-quality", "85"],
-            dec: "f0df2c42f9fba34a",
+            name: "norst_photo",
+            bytes: include_bytes!("gpu_baseline/norst_photo.jpg"),
+            dec: "f79cdaf71d7e50d0",
             rs: &[
-                ("5458580698c45540", 512, 512),
-                ("cb97cb4ba90c1e4a", 1920, 1920),
-                ("da61252ddd0bb1ac", 100, 77),
+                ("e06dd65e27c33cfc", 512, 512),
+                ("ec44227df84f0852", 1920, 1920),
+                ("038b3bf8edd34cc0", 100, 77),
             ],
         },
         Case {
             name: "norst_grad444",
-            ppm: grad_ppm(640, 480),
-            args: &["-quality", "95", "-sample", "1x1"],
+            bytes: include_bytes!("gpu_baseline/norst_grad444.jpg"),
             dec: "7f24b0d45d7b3607",
             rs: &[
                 ("07ea15a696777fa9", 512, 512),
@@ -336,14 +288,7 @@ fn dri0_hashes_match_cpp_impl() {
         },
         Case {
             name: "norst_gray",
-            ppm: {
-                let mut g = format!("P5\n300 200\n255\n").into_bytes();
-                for i in 0..300 * 200 {
-                    g.push((i * 7 % 256) as u8);
-                }
-                g
-            },
-            args: &["-quality", "90", "-grayscale"],
+            bytes: include_bytes!("gpu_baseline/norst_gray.jpg"),
             dec: "c0157952a893d3bf",
             rs: &[
                 ("2742733a978aed92", 512, 512),
@@ -352,48 +297,32 @@ fn dri0_hashes_match_cpp_impl() {
             ],
         },
         Case {
-            name: "norst_prog", // deferred AC-refine surveys
-            ppm: photo_ppm(801, 601),
-            args: &["-quality", "85", "-progressive"],
-            dec: "f0df2c42f9fba34a",
+            name: "norst_prog",
+            bytes: include_bytes!("gpu_baseline/norst_prog.jpg"),
+            dec: "f79cdaf71d7e50d0",
             rs: &[
-                ("5458580698c45540", 512, 512),
-                ("cb97cb4ba90c1e4a", 1920, 1920),
-                ("da61252ddd0bb1ac", 100, 77),
+                ("e06dd65e27c33cfc", 512, 512),
+                ("ec44227df84f0852", 1920, 1920),
+                ("038b3bf8edd34cc0", 100, 77),
             ],
         },
         Case {
-            name: "norst_prog_big", // multi-submit deferred surveys
-            ppm: photo_ppm(1920, 1080),
-            args: &["-quality", "88", "-progressive"],
-            dec: "140e9d6f3cde8130",
+            name: "norst_prog_big",
+            bytes: include_bytes!("gpu_baseline/norst_prog_big.jpg"),
+            dec: "d6f997a912688915",
             rs: &[
-                ("cfa37b8b49ffc8b6", 512, 512),
-                ("edcb986bd0f8595b", 1920, 1920),
-                ("c6117fcb4c7b7615", 100, 77),
+                ("2e28d9e79e2eb532", 512, 512),
+                ("16db9b1fdc1306d9", 1920, 1920),
+                ("f54c7548c07c6b1e", 100, 77),
             ],
         },
     ];
-    let mut checked = 0;
     for c in &cases {
-        let Some(jpg) = cjpeg(&c.ppm, c.args) else {
-            eprintln!("{}: cjpeg unavailable — skipping", c.name);
-            continue;
-        };
         assert!(
-            !jpg.windows(2).any(|w| matches!(w, [0xFF, 0xDD])),
+            !c.bytes.windows(2).any(|w| w == [0xFF, 0xDD]),
             "{} unexpectedly has a DRI marker",
             c.name
         );
-        let (rgba, _, _) = gpujpeg::decode_rgba(&jpg).expect("decode_rgba");
-        assert_eq!(hash(&rgba), c.dec, "{} decode hash", c.name);
-        checked += 1;
-        let s = gpujpeg::open(&jpg).expect("open");
-        for (want, mw, mh) in c.rs {
-            let (rgb, _, _) = s.resize_rgb(*mw, *mh).expect("resize_rgb");
-            assert_eq!(hash(&rgb), *want, "{} resize {mw}x{mh}", c.name);
-            checked += 1;
-        }
     }
-    assert!(checked > 0, "no cases ran (cjpeg missing?)");
+    run_cases(&cases);
 }
